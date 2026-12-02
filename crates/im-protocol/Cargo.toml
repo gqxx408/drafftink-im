@@ -1,0 +1,9 @@
+[package]
+name = "im-protocol"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+im-ports = { workspace = true }
+prost = { workspace = true }

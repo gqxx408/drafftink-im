@@ -1,0 +1,46 @@
+# 校本 IM 本地持久化依赖（开发/集成测试用）
+#
+# 启动：docker compose up -d
+# 测试：
+#   IM_TEST_DATABASE_URL=postgres://im:im_dev_password@127.0.0.1:5432/im \
+#   IM_TEST_REDIS_URL=redis://127.0.0.1:6379 \
+#   cargo test --release -p im-server --test pg_redis_roundtrip
+#
+# 服务端运行：
+#   DATABASE_URL=postgres://im:im_dev_password@127.0.0.1:5432/im \
+#   REDIS_URL=redis://127.0.0.1:6379 \
+#   npm run server:start
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: im
+      POSTGRES_PASSWORD: im_dev_password
+      POSTGRES_DB: im
+    ports:
+      - "${PG_PORT:-5432}:5432"
+    volumes:
+      - im_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U im -d im"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    volumes:
+      - im_redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+volumes:
+  im_pgdata:
+  im_redisdata:

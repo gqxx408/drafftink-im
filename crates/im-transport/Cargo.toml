@@ -1,0 +1,16 @@
+[package]
+name = "im-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+im-ports = { workspace = true }
+im-protocol = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+prost = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rustls = { workspace = true }

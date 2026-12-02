@@ -1,0 +1,7 @@
+/target
+/web/node_modules
+/web/dist
+/apps/desktop-tauri/target
+/apps/desktop-tauri/gen/schemas
+*.log
+.DS_Store

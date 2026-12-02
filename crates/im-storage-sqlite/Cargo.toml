@@ -1,0 +1,10 @@
+[package]
+name = "im-storage-sqlite"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+im-ports = { workspace = true }
+im-domain = { workspace = true }
+rusqlite = { workspace = true }

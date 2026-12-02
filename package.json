@@ -1,0 +1,21 @@
+{
+  "name": "drafftink-im",
+  "private": true,
+  "version": "0.1.0",
+  "description": "校本 IM：Rust core + Tauri 2 + Vue 3。根脚本只负责编排，前端代码在 web/。",
+  "scripts": {
+    "web:dev": "npm --prefix web run dev",
+    "web:build": "npm --prefix web run build",
+    "web:typecheck": "npm --prefix web run typecheck",
+    "tauri:dev": "npm --prefix web install && cd apps/desktop-tauri && node ../../web/node_modules/@tauri-apps/cli/tauri.js dev",
+    "tauri:build": "npm run web:build && cd apps/desktop-tauri && node ../../web/node_modules/@tauri-apps/cli/tauri.js build",
+    "server:start": "cargo run --release -p im-server",
+    "deps:up": "docker compose up -d",
+    "deps:down": "docker compose down",
+    "test:pg": "cargo test --release -p im-server --test pg_redis_roundtrip",
+    "rust:test": "cargo test --workspace --release",
+    "rust:clippy": "cargo clippy --workspace --all-targets --release -- -D warnings",
+    "rust:build": "cargo build --release",
+    "verify": "npm run web:typecheck && npm run web:build && npm run rust:clippy && npm run rust:test && npm run rust:build"
+  }
+}

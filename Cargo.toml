@@ -1,0 +1,68 @@
+# 校本 IM monorepo（2026-11-30 起步）
+#
+# 分层约束与 drafftink 主项目保持一致：
+#   im-ports      零 I/O 的 trait + 跨语言 DTO + 稳定错误码
+#   im-domain     实体与业务规则，只依赖 ports
+#   im-core       业务编排，依赖 ports，零 FFI / 零具体 adapter
+#   im-storage-*  ports 的存储适配器
+#   im-transport  ports 的传输适配器
+#   im-crypto     ports 的 Cipher 适配器
+#   desktop-tauri 组装层，唯一允许依赖 tauri / 具体 adapter
+#
+# 验证规范：全部使用 release —— cargo build --release /
+# cargo clippy --workspace --all-targets --release -- -D warnings /
+# cargo test --workspace --release。
+
+[workspace]
+resolver = "2"
+members = [
+  "crates/im-ports",
+  "crates/im-protocol",
+  "crates/im-domain",
+  "crates/im-core",
+  "crates/im-storage-sqlite",
+  "crates/im-transport",
+  "crates/im-crypto",
+  "crates/im-server",
+  "apps/desktop-tauri",
+]
+default-members = ["apps/desktop-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+# 内部 crate：唯一 path 来源，成员一律 { workspace = true }。
+im-ports = { path = "crates/im-ports" }
+im-protocol = { path = "crates/im-protocol" }
+im-domain = { path = "crates/im-domain" }
+im-core = { path = "crates/im-core" }
+im-storage-sqlite = { path = "crates/im-storage-sqlite" }
+im-transport = { path = "crates/im-transport" }
+im-crypto = { path = "crates/im-crypto" }
+im-server = { path = "crates/im-server" }
+
+# 外部依赖版本收拢。
+anyhow = "1"
+thiserror = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+aes-gcm = "0.10"
+rand = "0.8"
+tauri = { version = "2", features = [] }
+tauri-build = { version = "2", features = [] }
+prost = "0.13"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "sync", "io-util"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"
+rcgen = "0.13"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12", "ring"] }
+async-trait = "0.1"
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio-rustls", "postgres", "macros", "migrate"] }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }

@@ -1,0 +1,22 @@
+[package]
+name = "im-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+im-ports = { workspace = true }
+im-protocol = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
+rcgen = { workspace = true }
+rustls = { workspace = true }
+tokio-rustls = { workspace = true }
+async-trait = { workspace = true }
+sqlx = { workspace = true }
+redis = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+im-transport = { workspace = true }

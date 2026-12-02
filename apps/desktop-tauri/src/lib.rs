@@ -1,0 +1,158 @@
+//! Tauri 组装层：唯一允许知道具体 adapter、路径和事件的地方。
+
+use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
+
+use im_core::ImService;
+use im_crypto::Aes256GcmCipher;
+use im_ports::{ImError, MessageBatchEvent, ReceiptKind, Transport};
+use im_protocol::{frame_cmd, Cmd};
+use im_storage_sqlite::SqliteMessageStore;
+use im_transport::{LoopbackTransport, WsTransport};
+use tauri::{AppHandle, Builder, Emitter, Manager};
+
+mod commands;
+mod state;
+
+type TransportBundle = (
+    Arc<dyn Transport>,
+    Option<Arc<LoopbackTransport>>,
+    Option<Arc<WsTransport>>,
+);
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    Builder::default()
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            fs::create_dir_all(&data_dir)?;
+
+            // 演示阶段把密钥放在应用私有目录；生产应替换成系统 Keychain / Credential Store。
+            // 密钥不写日志、不进错误、不随 DTO 传给前端。
+            let key = load_or_create_key(&data_dir.join("im.key"))?;
+            let cipher = Arc::new(Aes256GcmCipher::new(key));
+            let store = Arc::new(SqliteMessageStore::open(data_dir.join("im.sqlite3"))?);
+
+            // IM_SERVER_URL 存在即走真实 WSS；缺省时用 loopback 离线演示。
+            let server_url = std::env::var("IM_SERVER_URL")
+                .ok()
+                .filter(|url| !url.trim().is_empty());
+            let (transport, demo_transport, ws_transport): TransportBundle = match server_url {
+                Some(url) => {
+                    let user_id =
+                        std::env::var("IM_USER_ID").unwrap_or_else(|_| "teacher_1".to_owned());
+                    let device_id = std::env::var("IM_DEVICE_ID")
+                        .unwrap_or_else(|_| format!("desktop-{}", std::process::id()));
+                    let ws = Arc::new(WsTransport::connect(url, user_id, device_id)?);
+                    (ws.clone(), None, Some(ws))
+                }
+                None => {
+                    let loopback = Arc::new(LoopbackTransport::new(cipher.clone()));
+                    (loopback.clone(), Some(loopback), None)
+                }
+            };
+
+            let service = Arc::new(ImService::new(
+                store,
+                Arc::new(transport),
+                cipher,
+                "teacher_1".to_owned(),
+            ));
+
+            if let Some(ws) = ws_transport.clone() {
+                spawn_push_worker(app.handle().clone(), service.clone(), ws);
+            }
+
+            app.manage(state::AppState {
+                service,
+                demo_transport,
+                ws_transport,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            commands::bootstrap,
+            commands::list_conversations,
+            commands::list_messages,
+            commands::sync_conversation,
+            commands::send_text,
+            commands::mark_read,
+            commands::confirm_message,
+            commands::demo_peer_reply,
+        ])
+        .run(tauri::generate_context!())
+        .expect("failed to run tauri application");
+}
+
+/// 服务端推送帧 -> 本地落库 -> emit 给 Vue 的桥接线程。
+fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<WsTransport>) {
+    std::thread::Builder::new()
+        .name("im-push-worker".to_owned())
+        .spawn(move || loop {
+            match ws.try_recv_push() {
+                Some(frame) => match frame_cmd(&frame) {
+                    Cmd::PushMessage => {
+                        let conv_id = frame.conv_id.clone();
+                        if let Ok(fresh) = service.sync(&conv_id, 100) {
+                            if !fresh.is_empty() {
+                                let _ = app.emit(
+                                    commands::EVENT_MESSAGE,
+                                    MessageBatchEvent {
+                                        conv_id: conv_id.clone(),
+                                        messages: fresh,
+                                        silent: frame.silent,
+                                    },
+                                );
+                            }
+                            if let Ok(conversations) = service.list_conversations() {
+                                let _ = app.emit(commands::EVENT_CONVERSATIONS, conversations);
+                            }
+                        }
+                    }
+                    Cmd::PushReceipt => {
+                        if let Ok(kind) = ReceiptKind::from_i64(frame.receipt_kind as i64) {
+                            if let Ok(view) = service.apply_receipt(
+                                &frame.conv_id,
+                                &frame.msg_id,
+                                &frame.sender_id,
+                                kind,
+                                frame.timestamp,
+                            ) {
+                                let _ = app.emit(
+                                    commands::EVENT_MESSAGE,
+                                    MessageBatchEvent {
+                                        conv_id: frame.conv_id.clone(),
+                                        messages: vec![view],
+                                        silent: frame.silent,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                },
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        })
+        .expect("failed to spawn push worker");
+}
+
+fn load_or_create_key(path: &Path) -> Result<[u8; 32], Box<dyn Error>> {
+    if path.exists() {
+        let bytes = fs::read(path)?;
+        if bytes.len() != 32 {
+            return Err(Box::new(ImError::Crypto));
+        }
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&bytes);
+        return Ok(key);
+    }
+
+    let key = Aes256GcmCipher::generate_key();
+    fs::write(path, key)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(key)
+}

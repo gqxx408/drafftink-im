@@ -1,0 +1,347 @@
+//! 跨层端口：零 I/O 的 DTO、trait 与稳定错误码。
+//!
+//! 约束（沿用 drafftink 验收规范）：
+//! - 只定义契约，不依赖任何存储 / 网络 / FFI 实现；
+//! - 错误码稳定，前端按 code 分支，不解析自然语言；
+//! - 错误信息中绝不出现密钥、凭据或消息明文。
+
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+pub type UserId = String;
+pub type ConvId = String;
+pub type MsgId = String;
+pub type ClientMsgId = String;
+pub type Seq = i64;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationKind {
+    #[default]
+    Single,
+    Group,
+}
+
+impl ConversationKind {
+    pub fn as_i64(self) -> i64 {
+        match self {
+            Self::Single => 1,
+            Self::Group => 2,
+        }
+    }
+
+    pub fn from_i64(value: i64) -> Result<Self, ImError> {
+        match value {
+            1 => Ok(Self::Single),
+            2 => Ok(Self::Group),
+            _ => Err(ImError::invalid_argument("conversation_kind")),
+        }
+    }
+}
+
+/// 消息状态机：sending -> sent / failed；failed -> sending；sent 为终态。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageStatus {
+    #[default]
+    Sending,
+    Sent,
+    Failed,
+}
+
+impl MessageStatus {
+    pub fn as_i64(self) -> i64 {
+        match self {
+            Self::Sending => 0,
+            Self::Sent => 1,
+            Self::Failed => 2,
+        }
+    }
+
+    pub fn from_i64(value: i64) -> Result<Self, ImError> {
+        match value {
+            0 => Ok(Self::Sending),
+            1 => Ok(Self::Sent),
+            2 => Ok(Self::Failed),
+            _ => Err(ImError::invalid_argument("message_status")),
+        }
+    }
+}
+
+/// 三层回执：送达 / 阅读 / 确认。确认隐含阅读，阅读隐含送达。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Delivered,
+    Read,
+    Confirmed,
+}
+
+impl ReceiptKind {
+    pub fn as_i64(self) -> i64 {
+        match self {
+            Self::Delivered => 1,
+            Self::Read => 2,
+            Self::Confirmed => 3,
+        }
+    }
+
+    pub fn from_i64(value: i64) -> Result<Self, ImError> {
+        match value {
+            1 => Ok(Self::Delivered),
+            2 => Ok(Self::Read),
+            3 => Ok(Self::Confirmed),
+            _ => Err(ImError::invalid_argument("receipt_kind")),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Conversation {
+    pub conv_id: ConvId,
+    pub conv_key: String,
+    pub kind: ConversationKind,
+    pub title: String,
+    /// 会话内权威最大序号；序号由服务端 / transport ACK 分配，非时间戳。
+    pub max_seq: Seq,
+    pub last_msg_at: i64,
+    /// 新成员从此序号之后开始看，屏蔽历史。
+    pub join_seq: Seq,
+    pub unread: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MemberState {
+    pub user_id: UserId,
+    pub read_seq: Seq,
+    pub recv_seq: Seq,
+    pub join_seq: Seq,
+    pub unread: i64,
+}
+
+/// 存储中的消息：content 为已加密密文，只有 im-core 会解密成 MessageView。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Message {
+    pub msg_id: MsgId,
+    pub conv_id: ConvId,
+    /// 0 表示尚未拿到权威序号的本地 pending 消息。
+    pub seq: Seq,
+    pub sender_id: UserId,
+    pub client_msg_id: ClientMsgId,
+    pub msg_type: i32,
+    pub content: Vec<u8>,
+    pub status: MessageStatus,
+    pub send_at: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Receipt {
+    pub msg_id: MsgId,
+    pub conv_id: ConvId,
+    pub user_id: UserId,
+    pub kind: ReceiptKind,
+    pub at: i64,
+}
+
+/// 交给前端的视图：密文已解密，且不暴露任何密钥材料。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageView {
+    pub msg_id: MsgId,
+    pub conv_id: ConvId,
+    pub seq: Seq,
+    pub sender_id: UserId,
+    pub client_msg_id: ClientMsgId,
+    pub msg_type: i32,
+    pub content_text: String,
+    pub status: MessageStatus,
+    pub send_at: i64,
+    pub receipts: Vec<Receipt>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct Ack {
+    pub msg_id: MsgId,
+    pub seq: Seq,
+    pub at: i64,
+}
+
+/// Rust 后端主动下发给前端的负载；前端只监听事件，不自己发网络请求。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct MessageBatchEvent {
+    pub conv_id: ConvId,
+    pub messages: Vec<MessageView>,
+    /// 同一用户多端推送时，非最活跃端为 true；前端据此抑制提醒但仍更新消息。
+    pub silent: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum OutboundFrame {
+    Message { msg: Message },
+    Receipt {
+        conv_id: ConvId,
+        msg_id: MsgId,
+        kind: ReceiptKind,
+        upto_seq: Seq,
+    },
+}
+
+/// 本地存储端口。所有序号推进都必须是单调且幂等的。
+pub trait MessageStore: Send + Sync {
+    fn ensure_conversation(&self, conv: &Conversation) -> Result<(), ImError>;
+    fn get_conversation(&self, conv_id: &str) -> Result<Option<Conversation>, ImError>;
+    fn list_conversations(&self) -> Result<Vec<Conversation>, ImError>;
+
+    /// 幂等写入：按 (sender_id, client_msg_id) 与 (conv_id, seq>0) 去重。
+    fn insert_message(&self, msg: &Message) -> Result<(), ImError>;
+    fn get_message(&self, msg_id: &str) -> Result<Option<Message>, ImError>;
+    /// 将 pending 消息提升为权威序号；重复 ACK 返回已落库版本。
+    fn ack_message(&self, msg_id: &str, seq: Seq, at: i64) -> Result<Message, ImError>;
+    fn mark_failed(&self, msg_id: &str) -> Result<(), ImError>;
+    fn list_messages(
+        &self,
+        conv_id: &str,
+        after_seq: Seq,
+        limit: i64,
+    ) -> Result<Vec<Message>, ImError>;
+    fn advance_max_seq(&self, conv_id: &str, seq: Seq, at: i64) -> Result<(), ImError>;
+
+    fn get_cursor(&self, conv_id: &str) -> Result<Seq, ImError>;
+    fn set_cursor(&self, conv_id: &str, cursor: Seq) -> Result<(), ImError>;
+    fn get_read_seq(&self, conv_id: &str) -> Result<Seq, ImError>;
+    fn set_read_seq(&self, conv_id: &str, read_seq: Seq) -> Result<(), ImError>;
+    fn set_unread(&self, conv_id: &str, unread: i64) -> Result<(), ImError>;
+
+    fn add_receipt(&self, receipt: &Receipt) -> Result<(), ImError>;
+    fn list_receipts(&self, conv_id: &str) -> Result<Vec<Receipt>, ImError>;
+}
+
+/// 传输端口。MVP 有 loopback 实现，WSS 实现后续接入；core 不感知差异。
+pub trait Transport: Send + Sync {
+    fn send_message(&self, msg: &Message) -> Result<Ack, ImError>;
+    fn send_receipt(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        user_id: &str,
+        kind: ReceiptKind,
+        upto_seq: Seq,
+    ) -> Result<(), ImError>;
+    fn pull(&self, conv_id: &str, after_seq: Seq, limit: i64) -> Result<Vec<Message>, ImError>;
+}
+
+/// Arc<dyn Transport> 本身也是 Transport，便于组装层在 WSS / loopback 间切换。
+impl<T: Transport + ?Sized> Transport for Arc<T> {
+    fn send_message(&self, msg: &Message) -> Result<Ack, ImError> {
+        (**self).send_message(msg)
+    }
+
+    fn send_receipt(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        user_id: &str,
+        kind: ReceiptKind,
+        upto_seq: Seq,
+    ) -> Result<(), ImError> {
+        (**self).send_receipt(conv_id, msg_id, user_id, kind, upto_seq)
+    }
+
+    fn pull(&self, conv_id: &str, after_seq: Seq, limit: i64) -> Result<Vec<Message>, ImError> {
+        (**self).pull(conv_id, after_seq, limit)
+    }
+}
+
+/// 字段级加密端口。密钥不进入任何 DTO、日志或错误。
+pub trait Cipher: Send + Sync {
+    fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, ImError>;
+    fn decrypt(&self, cipher_text: &[u8]) -> Result<Vec<u8>, ImError>;
+}
+
+/// 稳定错误码：前端按 code 分支，message 仅用于展示。
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ImError {
+    #[error("E_IM_INVALID_ARGUMENT: 参数无效")]
+    InvalidArgument,
+    #[error("E_IM_NOT_FOUND: 资源不存在")]
+    NotFound,
+    #[error("E_IM_CONFLICT: 状态冲突")]
+    Conflict,
+    #[error("E_IM_STORAGE: 本地存储失败")]
+    Storage,
+    #[error("E_IM_CRYPTO: 加密操作失败")]
+    Crypto,
+    #[error("E_IM_TRANSPORT: 传输失败")]
+    Transport,
+    #[error("E_IM_UNAUTHORIZED: 无权限")]
+    Unauthorized,
+}
+
+impl ImError {
+    pub fn invalid_argument(_field: &'static str) -> Self {
+        Self::InvalidArgument
+    }
+
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InvalidArgument => "E_IM_INVALID_ARGUMENT",
+            Self::NotFound => "E_IM_NOT_FOUND",
+            Self::Conflict => "E_IM_CONFLICT",
+            Self::Storage => "E_IM_STORAGE",
+            Self::Crypto => "E_IM_CRYPTO",
+            Self::Transport => "E_IM_TRANSPORT",
+            Self::Unauthorized => "E_IM_UNAUTHORIZED",
+        }
+    }
+
+    pub fn payload(&self) -> ErrorPayload {
+        ErrorPayload {
+            code: self.code().to_owned(),
+            message: self.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ErrorPayload {
+    pub code: String,
+    pub message: String,
+}
+
+impl From<ImError> for ErrorPayload {
+    fn from(value: ImError) -> Self {
+        value.payload()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_codes_are_stable_and_do_not_leak_secrets() {
+        let err = ImError::Crypto;
+        let payload = err.payload();
+        assert_eq!(payload.code, "E_IM_CRYPTO");
+        assert!(!payload.message.contains('k'));
+        assert!(!payload.message.contains("secret"));
+    }
+
+    #[test]
+    fn enum_round_trip() {
+        assert_eq!(MessageStatus::from_i64(0).unwrap(), MessageStatus::Sending);
+        assert_eq!(MessageStatus::from_i64(1).unwrap(), MessageStatus::Sent);
+        assert_eq!(MessageStatus::from_i64(2).unwrap(), MessageStatus::Failed);
+        assert_eq!(ReceiptKind::from_i64(3).unwrap(), ReceiptKind::Confirmed);
+        assert!(ConversationKind::from_i64(9).is_err());
+    }
+}

@@ -1,0 +1,545 @@
+//! 服务端存储抽象与连接注册表。
+//! 内存实现用于测试/离线；PG+Redis 实现用于私有化部署。
+
+use std::{
+    cmp::Reverse,
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex},
+    time::SystemTime,
+};
+
+use async_trait::async_trait;
+use im_ports::{ImError, MessageStatus, ReceiptKind};
+use im_protocol::{error_frame, push_message_frame, push_receipt_frame, Cmd, Frame, PbMessage};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RouteTarget {
+    pub user_id: String,
+    pub device_id: String,
+    pub node_id: String,
+    pub conn_id: String,
+    pub last_seen: i64,
+}
+
+#[async_trait]
+pub trait ServerStore: Send + Sync + std::fmt::Debug {
+    async fn on_join(&self, frame: Frame) -> Result<Frame, ImError>;
+    async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError>;
+    async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError>;
+    async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError>;
+
+    /// Redis 路由表：用户 -> 设备 -> 节点/连接。
+    async fn register_route(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        node_id: &str,
+        conn_id: &str,
+    ) -> Result<(), ImError>;
+    async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError>;
+    async fn route_targets(&self, user_id: &str) -> Result<Vec<RouteTarget>, ImError>;
+
+    /// 会话成员表：扇出范围由它决定，不靠猜 conv_id 格式。
+    async fn conversation_members(&self, conv_id: &str) -> Result<Vec<String>, ImError>;
+
+    /// 跨节点推送：把编码后的推送帧发到目标节点的 Redis 频道。
+    async fn publish_push(&self, node_id: &str, frame: &Frame) -> Result<(), ImError>;
+
+    /// 本节点订阅循环：收到跨节点帧后投递到 ConnectionRegistry。
+    async fn subscribe_push(
+        &self,
+        node_id: &str,
+        registry: Arc<ConnectionRegistry>,
+    ) -> Result<(), ImError>;
+}
+
+/// 本机 WebSocket 连接注册表：conn_id -> 推送帧发送端。
+#[derive(Debug, Default)]
+pub struct ConnectionRegistry {
+    inner: Mutex<HashMap<String, mpsc::UnboundedSender<Frame>>>,
+}
+
+impl ConnectionRegistry {
+    pub fn register(&self) -> (String, mpsc::UnboundedReceiver<Frame>) {
+        let conn_id = Uuid::new_v4().to_string();
+        let (tx, rx) = mpsc::unbounded_channel::<Frame>();
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.insert(conn_id.clone(), tx);
+        }
+        (conn_id, rx)
+    }
+
+    pub fn send(&self, conn_id: &str, frame: Frame) -> Result<(), ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Transport)?;
+        match inner.get(conn_id) {
+            Some(tx) => tx.send(frame).map_err(|_| ImError::Transport),
+            None => Err(ImError::NotFound),
+        }
+    }
+
+    pub fn unregister(&self, conn_id: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.remove(conn_id);
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct ServerState {
+    store: Arc<dyn ServerStore>,
+    pub node_id: String,
+    pub registry: Arc<ConnectionRegistry>,
+}
+
+impl ServerState {
+    pub fn new(store: Arc<dyn ServerStore>) -> Self {
+        Self::with_node_id(store, Uuid::new_v4().to_string())
+    }
+
+    pub fn with_node_id(store: Arc<dyn ServerStore>, node_id: impl Into<String>) -> Self {
+        Self {
+            store,
+            node_id: node_id.into(),
+            registry: Arc::new(ConnectionRegistry::default()),
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self::new(Arc::new(InMemoryStore::default()))
+    }
+
+    pub fn registry(&self) -> &Arc<ConnectionRegistry> {
+        &self.registry
+    }
+
+    pub async fn on_join(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_join(frame).await
+    }
+
+    pub async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_send_message(frame).await
+    }
+
+    pub async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_pull(frame).await
+    }
+
+    pub async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_receipt(frame).await
+    }
+
+    pub async fn subscribe_push(&self) -> Result<(), ImError> {
+        self.store
+            .subscribe_push(&self.node_id, self.registry.clone())
+            .await
+    }
+
+    pub async fn register_route(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        conn_id: &str,
+    ) -> Result<(), ImError> {
+        self.store
+            .register_route(user_id, device_id, &self.node_id, conn_id)
+            .await
+    }
+
+    pub async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
+        self.store.unregister_route(user_id, device_id).await
+    }
+
+    /// ACK 之后调用：把新消息扇出给会话成员的所有在线设备。
+    /// 同一用户多端只有最活跃端 `silent=false`，避免重复提醒。
+    pub async fn fanout_message(
+        &self,
+        conv_id: &str,
+        sender_id: &str,
+        pb: &PbMessage,
+    ) -> Result<(), ImError> {
+        let members = self.store.conversation_members(conv_id).await?;
+        for user in members {
+            if user == sender_id {
+                continue;
+            }
+            let mut targets = self.store.route_targets(&user).await?;
+            targets.sort_by_key(|target| Reverse(target.last_seen));
+            let mut primary = true;
+            for target in targets {
+                let frame = push_message_frame(
+                    conv_id,
+                    sender_id,
+                    vec![pb.clone()],
+                    &target.conn_id,
+                    !primary,
+                );
+                if target.node_id == self.node_id {
+                    let _ = self.registry.send(&target.conn_id, frame);
+                } else {
+                    // 跨节点走 Redis Pub/Sub，由目标节点投递到自己的连接注册表。
+                    let _ = self.store.publish_push(&target.node_id, &frame).await;
+                }
+                primary = false;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn fanout_receipt(&self, frame: &Frame) -> Result<(), ImError> {
+        let members = self.store.conversation_members(&frame.conv_id).await?;
+        for user in members {
+            if user == frame.sender_id {
+                continue;
+            }
+            let mut targets = self.store.route_targets(&user).await?;
+            targets.sort_by_key(|target| Reverse(target.last_seen));
+            let mut primary = true;
+            for target in targets {
+                let push = push_receipt_frame(
+                    &frame.conv_id,
+                    &frame.msg_id,
+                    &frame.sender_id,
+                    frame.receipt_kind,
+                    frame.timestamp,
+                    frame.seq,
+                    &target.conn_id,
+                    !primary,
+                );
+                if target.node_id == self.node_id {
+                    let _ = self.registry.send(&target.conn_id, push);
+                } else {
+                    let _ = self.store.publish_push(&target.node_id, &push).await;
+                }
+                primary = false;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Default for ServerState {
+    fn default() -> Self {
+        Self::in_memory()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct InMemoryStore {
+    inner: Mutex<InMemoryInner>,
+}
+
+#[derive(Debug, Default)]
+struct InMemoryInner {
+    seq: HashMap<String, i64>,
+    messages: HashMap<String, Vec<PbMessage>>,
+    seen: HashMap<(String, String), (i64, i64)>,
+    receipt_count: usize,
+    routes: HashMap<String, HashMap<String, RouteTarget>>,
+    members: HashMap<String, HashSet<String>>,
+}
+
+#[async_trait]
+impl ServerStore for InMemoryStore {
+    async fn on_join(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("join").code()));
+        }
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        inner
+            .members
+            .entry(frame.conv_id.clone())
+            .or_default()
+            .insert(frame.sender_id.clone());
+        Ok(Frame {
+            cmd: Cmd::JoinAck as i32,
+            conv_id: frame.conv_id,
+            sender_id: frame.sender_id,
+            ..Default::default()
+        })
+    }
+
+    async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() || frame.client_msg_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("send_message").code()));
+        }
+
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        inner
+            .members
+            .entry(frame.conv_id.clone())
+            .or_default()
+            .insert(frame.sender_id.clone());
+
+        let key = (frame.sender_id.clone(), frame.client_msg_id.clone());
+        if let Some(&(seq, at)) = inner.seen.get(&key) {
+            return Ok(ack_frame(&frame.msg_id, &frame.conv_id, seq, at));
+        }
+
+        let seq = inner.seq.entry(frame.conv_id.clone()).or_insert(0);
+        *seq += 1;
+        let seq = *seq;
+        let at = if frame.timestamp > 0 {
+            frame.timestamp
+        } else {
+            now_millis()
+        };
+        let msg_id = if frame.msg_id.is_empty() {
+            format!("srv:{}:{}", frame.conv_id, seq)
+        } else {
+            frame.msg_id.clone()
+        };
+        let msg_type = if frame.msg_type == 0 { 1 } else { frame.msg_type };
+        let pb = PbMessage {
+            msg_id: msg_id.clone(),
+            conv_id: frame.conv_id.clone(),
+            seq,
+            sender_id: frame.sender_id.clone(),
+            client_msg_id: frame.client_msg_id.clone(),
+            msg_type,
+            content: frame.payload,
+            status: MessageStatus::Sent.as_i64() as i32,
+            timestamp: at,
+        };
+
+        inner
+            .messages
+            .entry(frame.conv_id.clone())
+            .or_default()
+            .push(pb);
+        inner.seen.insert(key, (seq, at));
+        Ok(ack_frame(&msg_id, &frame.conv_id, seq, at))
+    }
+
+    async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("conv_id").code()));
+        }
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let after_seq = frame.seq;
+        let limit = frame.limit.max(0) as usize;
+        let messages = inner
+            .messages
+            .get(&frame.conv_id)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|m| m.seq > after_seq)
+                    .take(limit)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        Ok(Frame {
+            cmd: Cmd::PullResult as i32,
+            seq: after_seq,
+            conv_id: frame.conv_id,
+            messages,
+            ..Default::default()
+        })
+    }
+
+    async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.msg_id.is_empty() || frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("receipt").code()));
+        }
+        if ReceiptKind::from_i64(frame.receipt_kind as i64).is_err() {
+            return Ok(error_frame(ImError::invalid_argument("receipt_kind").code()));
+        }
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        inner
+            .members
+            .entry(frame.conv_id.clone())
+            .or_default()
+            .insert(frame.sender_id.clone());
+        inner.receipt_count += 1;
+        Ok(Frame {
+            cmd: Cmd::ReceiptAck as i32,
+            msg_id: frame.msg_id,
+            conv_id: frame.conv_id,
+            seq: frame.seq,
+            ..Default::default()
+        })
+    }
+
+    async fn register_route(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        node_id: &str,
+        conn_id: &str,
+    ) -> Result<(), ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let devices = inner.routes.entry(user_id.to_owned()).or_default();
+        devices.insert(
+            device_id.to_owned(),
+            RouteTarget {
+                user_id: user_id.to_owned(),
+                device_id: device_id.to_owned(),
+                node_id: node_id.to_owned(),
+                conn_id: conn_id.to_owned(),
+                last_seen: now_millis(),
+            },
+        );
+        Ok(())
+    }
+
+    async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if let Some(devices) = inner.routes.get_mut(user_id) {
+            devices.remove(device_id);
+            if devices.is_empty() {
+                inner.routes.remove(user_id);
+            }
+        }
+        Ok(())
+    }
+
+    async fn route_targets(&self, user_id: &str) -> Result<Vec<RouteTarget>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        Ok(inner
+            .routes
+            .get(user_id)
+            .map(|devices| devices.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    async fn conversation_members(&self, conv_id: &str) -> Result<Vec<String>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut members: Vec<String> = inner
+            .members
+            .get(conv_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
+        members.sort();
+        Ok(members)
+    }
+
+    async fn publish_push(&self, _node_id: &str, _frame: &Frame) -> Result<(), ImError> {
+        // 内存后端只用于单节点测试，跨节点发布无意义。
+        Ok(())
+    }
+
+    async fn subscribe_push(
+        &self,
+        _node_id: &str,
+        _registry: Arc<ConnectionRegistry>,
+    ) -> Result<(), ImError> {
+        // 单节点无需订阅；挂起直到运行时取消任务。
+        std::future::pending::<()>().await;
+        Ok(())
+    }
+}
+
+pub fn ack_frame(msg_id: &str, conv_id: &str, seq: i64, at: i64) -> Frame {
+    Frame {
+        cmd: Cmd::MessageAck as i32,
+        seq,
+        msg_id: msg_id.to_owned(),
+        conv_id: conv_id.to_owned(),
+        timestamp: at,
+        ..Default::default()
+    }
+}
+
+pub fn now_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use im_protocol::frame_cmd;
+
+    fn send_frame(sender: &str, client_msg_id: &str, conv: &str) -> Frame {
+        Frame {
+            cmd: Cmd::SendMessage as i32,
+            msg_id: format!("msg-{client_msg_id}"),
+            client_msg_id: client_msg_id.to_owned(),
+            conv_id: conv.to_owned(),
+            sender_id: sender.to_owned(),
+            timestamp: 1000,
+            payload: vec![1, 2, 3],
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn sequence_is_session_scoped() {
+        let store = InMemoryStore::default();
+        let a = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
+        let b = store.on_send_message(send_frame("teacher", "c2", "s_a_b")).await.unwrap();
+        let other = store.on_send_message(send_frame("teacher", "c3", "g_grade3")).await.unwrap();
+        assert_eq!(a.seq, 1);
+        assert_eq!(b.seq, 2);
+        assert_eq!(other.seq, 1);
+    }
+
+    #[tokio::test]
+    async fn client_msg_id_is_idempotent() {
+        let store = InMemoryStore::default();
+        let first = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
+        let retry = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
+        assert_eq!(first.seq, retry.seq);
+        assert_eq!(store.inner.lock().unwrap().messages["s_a_b"].len(), 1);
+    }
+
+    #[tokio::test]
+    async fn pull_uses_exclusive_cursor() {
+        let store = InMemoryStore::default();
+        for i in 0..3 {
+            store.on_send_message(send_frame("teacher", &format!("c{i}"), "s_a_b")).await.unwrap();
+        }
+        let result = store
+            .on_pull(Frame {
+                cmd: Cmd::Pull as i32,
+                conv_id: "s_a_b".into(),
+                seq: 1,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&result), Cmd::PullResult);
+        assert_eq!(result.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
+    }
+
+    #[tokio::test]
+    async fn route_table_tracks_node_and_connection() {
+        let store = InMemoryStore::default();
+        store.register_route("teacher", "desktop-1", "node-a", "conn-1").await.unwrap();
+        store.register_route("teacher", "phone-1", "node-a", "conn-2").await.unwrap();
+        let mut targets = store.route_targets("teacher").await.unwrap();
+        targets.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+        assert_eq!(targets[0].conn_id, "conn-1");
+        assert_eq!(targets[0].node_id, "node-a");
+
+        store.unregister_route("teacher", "desktop-1").await.unwrap();
+        assert_eq!(store.route_targets("teacher").await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn join_builds_conversation_members() {
+        let store = InMemoryStore::default();
+        for user in ["teacher", "student"] {
+            store
+                .on_join(Frame {
+                    cmd: Cmd::Join as i32,
+                    conv_id: "s_teacher_student".into(),
+                    sender_id: user.into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            store.conversation_members("s_teacher_student").await.unwrap(),
+            vec!["student".to_owned(), "teacher".to_owned()]
+        );
+    }
+}

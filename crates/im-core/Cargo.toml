@@ -1,0 +1,16 @@
+[package]
+name = "im-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+im-ports = { workspace = true }
+im-domain = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+
+[dev-dependencies]
+im-storage-sqlite = { workspace = true }
+im-transport = { workspace = true }
+im-crypto = { workspace = true }

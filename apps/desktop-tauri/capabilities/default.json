@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "主窗口最小权限：前端只做渲染，系统能力全部由 Rust 侧掌握",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

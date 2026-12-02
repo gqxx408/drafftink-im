@@ -1,0 +1,538 @@
+//! 传输适配器。
+//!
+//! - `LoopbackTransport`：进程内仿真，离线演示与测试用。
+//! - `WsTransport`：WSS + Protobuf 真实链路；同步 trait 通过后台 tokio 线程桥接，
+//!   core 完全不感知异步与 TLS。
+
+use std::{
+    collections::HashMap,
+    sync::{mpsc as std_mpsc, Arc, Mutex},
+    time::Duration,
+};
+
+use chrono::Utc;
+use futures_util::{SinkExt, StreamExt};
+use im_ports::{Ack, Cipher, ConvId, ImError, Message, MessageStatus, ReceiptKind, Seq, Transport};
+use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    crypto::{verify_tls12_signature, verify_tls13_signature},
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    ClientConfig, DigitallySignedStruct, SignatureScheme,
+};
+use tokio::{net::TcpStream, sync::mpsc, time::interval};
+use tokio_tungstenite::{
+    connect_async_tls_with_config, tungstenite::Message as WsMessage, MaybeTlsStream,
+    WebSocketStream,
+};
+use uuid::Uuid;
+
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
+const PONG_TIMEOUT: Duration = Duration::from_secs(60);
+const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(Default)]
+struct LoopbackState {
+    next_seq: HashMap<ConvId, Seq>,
+    messages: HashMap<ConvId, Vec<Message>>,
+}
+
+pub struct LoopbackTransport {
+    cipher: Arc<dyn Cipher>,
+    state: Mutex<LoopbackState>,
+}
+
+impl LoopbackTransport {
+    pub fn new(cipher: Arc<dyn Cipher>) -> Self {
+        Self {
+            cipher,
+            state: Mutex::new(LoopbackState::default()),
+        }
+    }
+
+    fn allocate_seq(state: &mut LoopbackState, conv_id: &str) -> Seq {
+        let seq = state.next_seq.entry(conv_id.to_owned()).or_insert(0);
+        *seq += 1;
+        *seq
+    }
+
+    /// 仅供本地演示：注入一条「对端」消息，随后由 core 按位点拉取。
+    pub fn inject_text(
+        &self,
+        conv_id: &str,
+        sender_id: &str,
+        text: &str,
+    ) -> Result<Message, ImError> {
+        let content = self.cipher.encrypt(text.as_bytes())?;
+        let mut state = self.state.lock().map_err(|_| ImError::Transport)?;
+        let seq = Self::allocate_seq(&mut state, conv_id);
+        let message = Message {
+            msg_id: Uuid::new_v4().to_string(),
+            conv_id: conv_id.to_owned(),
+            seq,
+            sender_id: sender_id.to_owned(),
+            client_msg_id: Uuid::new_v4().to_string(),
+            msg_type: 1,
+            content,
+            status: MessageStatus::Sent,
+            send_at: Utc::now().timestamp_millis(),
+        };
+        state
+            .messages
+            .entry(conv_id.to_owned())
+            .or_default()
+            .push(message.clone());
+        Ok(message)
+    }
+
+    /// 演示用：对端自动确认某条消息（仍走 Transport trait 的回执通道）。
+    pub fn confirm_from_peer(&self, conv_id: &str, msg_id: &str) -> Result<(), ImError> {
+        self.send_receipt(conv_id, msg_id, "peer", ReceiptKind::Confirmed, 0)
+    }
+}
+
+impl Transport for LoopbackTransport {
+    fn send_message(&self, msg: &Message) -> Result<Ack, ImError> {
+        let mut state = self.state.lock().map_err(|_| ImError::Transport)?;
+        let seq = Self::allocate_seq(&mut state, &msg.conv_id);
+        let mut stored = msg.clone();
+        stored.seq = seq;
+        stored.status = MessageStatus::Sent;
+        state
+            .messages
+            .entry(msg.conv_id.clone())
+            .or_default()
+            .push(stored);
+
+        Ok(Ack {
+            msg_id: msg.msg_id.clone(),
+            seq,
+            at: Utc::now().timestamp_millis(),
+        })
+    }
+
+    fn send_receipt(
+        &self,
+        _conv_id: &str,
+        _msg_id: &str,
+        _user_id: &str,
+        _kind: ReceiptKind,
+        _upto_seq: Seq,
+    ) -> Result<(), ImError> {
+        Ok(())
+    }
+
+    fn pull(&self, conv_id: &str, after_seq: Seq, limit: i64) -> Result<Vec<Message>, ImError> {
+        let state = self.state.lock().map_err(|_| ImError::Transport)?;
+        let mut result: Vec<Message> = state
+            .messages
+            .get(conv_id)
+            .map(|msgs| {
+                msgs.iter()
+                    .filter(|m| m.seq > after_seq)
+                    .take(limit.max(0) as usize)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        result.sort_by_key(|m| m.seq);
+        Ok(result)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// WSS + Protobuf 客户端
+// ---------------------------------------------------------------------------
+
+/// 开发期接受自签证书。生产部署应改为校内 CA 证书 + 证书固定。
+#[derive(Debug)]
+struct NoCertVerifier;
+
+impl ServerCertVerifier for NoCertVerifier {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+struct Request {
+    frame: Frame,
+    expected: Cmd,
+    resp: std_mpsc::SyncSender<Result<Frame, ImError>>,
+}
+
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type Pending = (Cmd, std_mpsc::SyncSender<Result<Frame, ImError>>);
+
+pub struct WsTransport {
+    tx: mpsc::UnboundedSender<Request>,
+    user_id: String,
+    device_id: String,
+    push_rx: Mutex<Option<std_mpsc::Receiver<Frame>>>,
+}
+
+impl WsTransport {
+    /// 连接是后台惰性完成的：调用可立即返回，首个 RPC 会等待握手成功。
+    /// user_id / device_id 会随每帧上报，服务端据此在 Redis 维护在线路由。
+    pub fn connect(
+        url: impl Into<String>,
+        user_id: impl Into<String>,
+        device_id: impl Into<String>,
+    ) -> Result<Self, ImError> {
+        let url = url.into();
+        let user_id = user_id.into();
+        let device_id = device_id.into();
+        let (tx, rx) = mpsc::unbounded_channel::<Request>();
+        let (push_tx, push_rx) = std_mpsc::channel::<Frame>();
+        let push_tx_for_loop = push_tx.clone();
+        std::thread::Builder::new()
+            .name("im-ws-client".to_owned())
+            .spawn(move || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("failed to build ws runtime");
+                runtime.block_on(client_loop(url, rx, push_tx_for_loop));
+            })
+            .map_err(|_| ImError::Transport)?;
+        Ok(Self {
+            tx,
+            user_id,
+            device_id,
+            push_rx: Mutex::new(Some(push_rx)),
+        })
+    }
+
+    /// 上报当前会话成员身份，服务端据此做会话成员表与多端扇出。
+    pub fn join(&self, conv_id: &str) -> Result<(), ImError> {
+        let frame = Frame {
+            cmd: Cmd::Join as i32,
+            conv_id: conv_id.to_owned(),
+            ..Default::default()
+        };
+        self.rpc(frame, Cmd::JoinAck)?;
+        Ok(())
+    }
+
+    /// 非阻塞读取服务端主动推送帧；组装层负责落库与 emit。
+    pub fn try_recv_push(&self) -> Option<Frame> {
+        let guard = self.push_rx.lock().ok()?;
+        let receiver = guard.as_ref()?;
+        receiver.try_recv().ok()
+    }
+
+    fn rpc(&self, mut frame: Frame, expected: Cmd) -> Result<Frame, ImError> {
+        if frame.device_id.is_empty() {
+            frame.device_id = self.device_id.clone();
+        }
+        if frame.sender_id.is_empty() {
+            frame.sender_id = self.user_id.clone();
+        }
+        let (resp_tx, resp_rx) = std_mpsc::sync_channel(1);
+        self.tx
+            .send(Request {
+                frame,
+                expected,
+                resp: resp_tx,
+            })
+            .map_err(|_| ImError::Transport)?;
+        resp_rx.recv().map_err(|_| ImError::Transport)?
+    }
+}
+
+impl Transport for WsTransport {
+    fn send_message(&self, msg: &Message) -> Result<Ack, ImError> {
+        let frame = Frame {
+            cmd: Cmd::SendMessage as i32,
+            msg_id: msg.msg_id.clone(),
+            client_msg_id: msg.client_msg_id.clone(),
+            conv_id: msg.conv_id.clone(),
+            sender_id: msg.sender_id.clone(),
+            timestamp: msg.send_at,
+            payload: msg.content.clone(),
+            msg_type: msg.msg_type,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::MessageAck)?;
+        Ok(Ack {
+            msg_id: response.msg_id,
+            seq: response.seq,
+            at: response.timestamp,
+        })
+    }
+
+    fn send_receipt(
+        &self,
+        conv_id: &str,
+        msg_id: &str,
+        user_id: &str,
+        kind: ReceiptKind,
+        upto_seq: Seq,
+    ) -> Result<(), ImError> {
+        let frame = Frame {
+            cmd: Cmd::Receipt as i32,
+            conv_id: conv_id.to_owned(),
+            msg_id: msg_id.to_owned(),
+            sender_id: user_id.to_owned(),
+            seq: upto_seq,
+            receipt_kind: kind.as_i64() as i32,
+            ..Default::default()
+        };
+        self.rpc(frame, Cmd::ReceiptAck)?;
+        Ok(())
+    }
+
+    fn pull(&self, conv_id: &str, after_seq: Seq, limit: i64) -> Result<Vec<Message>, ImError> {
+        let frame = Frame {
+            cmd: Cmd::Pull as i32,
+            conv_id: conv_id.to_owned(),
+            seq: after_seq,
+            limit: limit.max(0) as i32,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::PullResult)?;
+        Ok(im_protocol::from_pb_batch(&response.messages))
+    }
+}
+
+async fn connect_once(url: &str) -> Result<WsStream, ImError> {
+    let config = ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
+        .with_no_client_auth();
+    let connector = tokio_tungstenite::Connector::Rustls(Arc::new(config));
+    let (stream, _) = connect_async_tls_with_config(url, None, false, Some(connector))
+        .await
+        .map_err(|_| ImError::Transport)?;
+    Ok(stream)
+}
+
+async fn client_loop(
+    url: String,
+    mut rx: mpsc::UnboundedReceiver<Request>,
+    push_tx: std_mpsc::Sender<Frame>,
+) {
+    loop {
+        if rx.is_closed() {
+            break;
+        }
+        match connect_once(&url).await {
+            Ok(stream) => {
+                let _ = run_session(stream, &mut rx, &push_tx).await;
+            }
+            Err(_) => {
+                tokio::time::sleep(RECONNECT_DELAY).await;
+                continue;
+            }
+        }
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn run_session(
+    stream: WsStream,
+    rx: &mut mpsc::UnboundedReceiver<Request>,
+    push_tx: &std_mpsc::Sender<Frame>,
+) -> Result<(), ImError> {
+    let (mut sink, mut incoming) = stream.split();
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(bytes) = out_rx.recv().await {
+            if sink.send(WsMessage::Binary(bytes.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    let send_frame = |frame: Frame| {
+        if let Ok(bytes) = encode(&frame) {
+            let _ = out_tx.send(bytes);
+        }
+    };
+
+    let mut pending: Option<Pending> = None;
+    let mut heartbeat = interval(HEARTBEAT_INTERVAL);
+    heartbeat.tick().await;
+    let mut watchdog = interval(Duration::from_secs(1));
+    let mut last_pong = std::time::Instant::now();
+
+    loop {
+        tokio::select! {
+            request = rx.recv(), if pending.is_none() => {
+                let Some(request) = request else { return Ok(()); };
+                match encode(&request.frame) {
+                    Ok(bytes) => {
+                        let _ = out_tx.send(bytes);
+                        pending = Some((request.expected, request.resp));
+                    }
+                    Err(err) => {
+                        let _ = request.resp.send(Err(err));
+                    }
+                }
+            }
+            message = incoming.next() => {
+                let Some(message) = message else { break; };
+                match message {
+                    Ok(WsMessage::Binary(bytes)) => {
+                        let Ok(frame) = decode(&bytes) else { continue; };
+                        match frame_cmd(&frame) {
+                            // 服务端主动推送不占用请求-响应的 pending 槽位。
+                            Cmd::PushMessage | Cmd::PushReceipt => {
+                                let _ = push_tx.send(frame);
+                            }
+                            Cmd::Pong => last_pong = std::time::Instant::now(),
+                            Cmd::Ping => send_frame(Frame {
+                                cmd: Cmd::Pong as i32,
+                                ..Default::default()
+                            }),
+                            Cmd::Error => {
+                                if let Some((_, resp)) = pending.take() {
+                                    let _ = resp.send(Err(im_error_from_code(&frame.error_code)));
+                                }
+                            }
+                            cmd => {
+                                if let Some((expected, resp)) = pending.take() {
+                                    if cmd == expected {
+                                        let _ = resp.send(Ok(frame));
+                                    } else {
+                                        let _ = resp.send(Err(ImError::Transport));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(WsMessage::Close(_)) | Err(_) => break,
+                    _ => {}
+                }
+            }
+            _ = heartbeat.tick() => send_frame(Frame {
+                cmd: Cmd::Ping as i32,
+                ..Default::default()
+            }),
+            _ = watchdog.tick() => {
+                if last_pong.elapsed() > PONG_TIMEOUT {
+                    break;
+                }
+            }
+        }
+    }
+
+    if let Some((_, resp)) = pending.take() {
+        let _ = resp.send(Err(ImError::Transport));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use im_ports::Cipher;
+
+    struct TestCipher;
+    impl Cipher for TestCipher {
+        fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt(&self, cipher: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(cipher.to_vec())
+        }
+    }
+
+    fn message(conv: &str, client: &str) -> Message {
+        Message {
+            msg_id: Uuid::new_v4().to_string(),
+            conv_id: conv.to_owned(),
+            seq: 0,
+            sender_id: "me".into(),
+            client_msg_id: client.to_owned(),
+            msg_type: 1,
+            content: vec![1],
+            status: MessageStatus::Sending,
+            send_at: 1,
+        }
+    }
+
+    #[test]
+    fn send_assigns_session_scoped_sequence() {
+        let transport = LoopbackTransport::new(Arc::new(TestCipher));
+        let a = message("s_a_b", "c1");
+        let b = message("s_a_b", "c2");
+        let other = message("g_grade3", "c3");
+
+        assert_eq!(transport.send_message(&a).unwrap().seq, 1);
+        assert_eq!(transport.send_message(&b).unwrap().seq, 2);
+        assert_eq!(transport.send_message(&other).unwrap().seq, 1);
+    }
+
+    #[test]
+    fn pull_uses_exclusive_cursor() {
+        let transport = LoopbackTransport::new(Arc::new(TestCipher));
+        for i in 0..3 {
+            transport
+                .send_message(&message("s_a_b", &format!("c{i}")))
+                .unwrap();
+        }
+        assert_eq!(transport.pull("s_a_b", 0, 10).unwrap().len(), 3);
+        assert_eq!(
+            transport
+                .pull("s_a_b", 2, 10)
+                .unwrap()
+                .iter()
+                .map(|m| m.seq)
+                .collect::<Vec<_>>(),
+            vec![3]
+        );
+    }
+
+    #[test]
+    fn inject_text_uses_peer_sender_and_next_seq() {
+        let transport = LoopbackTransport::new(Arc::new(TestCipher));
+        transport
+            .send_message(&message("s_a_b", "local-c1"))
+            .unwrap();
+        let injected = transport.inject_text("s_a_b", "peer", "hello").unwrap();
+        assert_eq!(injected.sender_id, "peer");
+        assert_eq!(injected.seq, 2);
+        assert_eq!(injected.content, b"hello");
+    }
+}

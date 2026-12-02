@@ -1,0 +1,457 @@
+//! PostgreSQL + Redis 存储后端。
+//!
+//! PG 是权威：会话序号、消息、幂等键、回执都走事务。
+//! Redis 只做在线路由 / 在线状态，不参与消息正确性，避免双写不一致。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use im_ports::{ImError, MessageStatus, ReceiptKind};
+use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
+use redis::Client;
+use sqlx::{postgres::PgPoolOptions, PgPool};
+
+use crate::store::{ack_frame, now_millis, ConnectionRegistry, RouteTarget, ServerStore};
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS conversations (
+  conv_id      TEXT PRIMARY KEY,
+  max_seq      BIGINT NOT NULL DEFAULT 0,
+  last_msg_at  BIGINT NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS messages (
+  msg_id        TEXT PRIMARY KEY,
+  conv_id       TEXT NOT NULL REFERENCES conversations(conv_id),
+  seq           BIGINT NOT NULL,
+  sender_id     TEXT NOT NULL,
+  client_msg_id TEXT NOT NULL,
+  msg_type      INTEGER NOT NULL,
+  content       BYTEA NOT NULL,
+  status        INTEGER NOT NULL,
+  send_at       BIGINT NOT NULL,
+  CONSTRAINT uq_messages_conv_seq UNIQUE (conv_id, seq),
+  CONSTRAINT uq_messages_client UNIQUE (sender_id, client_msg_id)
+);
+CREATE INDEX IF NOT EXISTS idx_messages_pull ON messages (conv_id, seq);
+
+CREATE TABLE IF NOT EXISTS receipts (
+  msg_id   TEXT NOT NULL REFERENCES messages(msg_id),
+  conv_id  TEXT NOT NULL,
+  user_id  TEXT NOT NULL,
+  kind     INTEGER NOT NULL,
+  at       BIGINT NOT NULL,
+  PRIMARY KEY (msg_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS idx_receipts_conv ON receipts (conv_id);
+
+CREATE TABLE IF NOT EXISTS conversation_members (
+  conv_id  TEXT NOT NULL,
+  user_id  TEXT NOT NULL,
+  join_seq BIGINT NOT NULL DEFAULT 0,
+  PRIMARY KEY (conv_id, user_id)
+);
+";
+
+const ROUTE_TTL_SECS: i64 = 24 * 3600;
+const PRESENCE_TTL_SECS: i64 = 3600;
+
+#[derive(Debug)]
+pub struct PgRedisStore {
+    pool: PgPool,
+    redis: Client,
+}
+
+impl PgRedisStore {
+    pub async fn connect(database_url: &str, redis_url: &str) -> Result<Self, ImError> {
+        let pool = PgPoolOptions::new()
+            .max_connections(10)
+            .connect(database_url)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        sqlx::raw_sql(SCHEMA)
+            .execute(&pool)
+            .await
+            .map_err(|_| ImError::Storage)?;
+
+        let redis = Client::open(redis_url).map_err(|_| ImError::Transport)?;
+        let mut conn = redis
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let _: String = redis::cmd("PING")
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+
+        Ok(Self { pool, redis })
+    }
+
+    async fn redis_conn(&self) -> Result<redis::aio::MultiplexedConnection, ImError> {
+        self.redis
+            .get_multiplexed_async_connection()
+            .await
+            .map_err(|_| ImError::Transport)
+    }
+
+    async fn existing_ack(
+        &self,
+        sender_id: &str,
+        client_msg_id: &str,
+        conv_id: &str,
+    ) -> Result<Frame, ImError> {
+        let row: Option<(String, i64, i64)> = sqlx::query_as(
+            "SELECT msg_id, seq, send_at FROM messages WHERE sender_id = $1 AND client_msg_id = $2",
+        )
+        .bind(sender_id)
+        .bind(client_msg_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        row.map(|(msg_id, seq, at)| ack_frame(&msg_id, conv_id, seq, at))
+            .ok_or(ImError::NotFound)
+    }
+}
+
+fn is_unique_violation(err: &sqlx::Error) -> bool {
+    matches!(err, sqlx::Error::Database(db) if db.code().as_deref() == Some("23505"))
+}
+
+#[async_trait]
+impl ServerStore for PgRedisStore {
+    async fn on_join(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("join").code()));
+        }
+        sqlx::query(
+            "INSERT INTO conversation_members (conv_id, user_id, join_seq)
+             VALUES ($1, $2, 0)
+             ON CONFLICT (conv_id, user_id) DO NOTHING",
+        )
+        .bind(&frame.conv_id)
+        .bind(&frame.sender_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(Frame {
+            cmd: Cmd::JoinAck as i32,
+            conv_id: frame.conv_id,
+            sender_id: frame.sender_id,
+            ..Default::default()
+        })
+    }
+
+    async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() || frame.client_msg_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("send_message").code()));
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        let existing: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT seq, send_at FROM messages WHERE sender_id = $1 AND client_msg_id = $2",
+        )
+        .bind(&frame.sender_id)
+        .bind(&frame.client_msg_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        if let Some((seq, at)) = existing {
+            tx.commit().await.map_err(|_| ImError::Storage)?;
+            return Ok(ack_frame(&frame.msg_id, &frame.conv_id, seq, at));
+        }
+
+        let at = if frame.timestamp > 0 {
+            frame.timestamp
+        } else {
+            now_millis()
+        };
+        // 会话级序号在 PG 事务内原子分配；并发下唯一索引兜底，不依赖 Redis。
+        let seq: i64 = sqlx::query_scalar(
+            "INSERT INTO conversations (conv_id, max_seq, last_msg_at)
+             VALUES ($1, 1, $2)
+             ON CONFLICT (conv_id) DO UPDATE SET
+               max_seq = conversations.max_seq + 1,
+               last_msg_at = GREATEST(conversations.last_msg_at, EXCLUDED.last_msg_at)
+             RETURNING max_seq",
+        )
+        .bind(&frame.conv_id)
+        .bind(at)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        sqlx::query(
+            "INSERT INTO conversation_members (conv_id, user_id, join_seq)
+             VALUES ($1, $2, 0)
+             ON CONFLICT (conv_id, user_id) DO NOTHING",
+        )
+        .bind(&frame.conv_id)
+        .bind(&frame.sender_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        let msg_id = if frame.msg_id.is_empty() {
+            format!("srv:{}:{}", frame.conv_id, seq)
+        } else {
+            frame.msg_id.clone()
+        };
+        let msg_type = if frame.msg_type == 0 { 1 } else { frame.msg_type };
+
+        let inserted = sqlx::query(
+            "INSERT INTO messages
+               (msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+        )
+        .bind(&msg_id)
+        .bind(&frame.conv_id)
+        .bind(seq)
+        .bind(&frame.sender_id)
+        .bind(&frame.client_msg_id)
+        .bind(msg_type)
+        .bind(&frame.payload)
+        .bind(MessageStatus::Sent.as_i64())
+        .bind(at)
+        .execute(&mut *tx)
+        .await;
+
+        match inserted {
+            Ok(_) => {
+                tx.commit().await.map_err(|_| ImError::Storage)?;
+                Ok(ack_frame(&msg_id, &frame.conv_id, seq, at))
+            }
+            Err(err) if is_unique_violation(&err) => {
+                // 并发重试：权威版本以 PG 中已落库的行为准。
+                drop(tx);
+                self.existing_ack(&frame.sender_id, &frame.client_msg_id, &frame.conv_id)
+                    .await
+            }
+            Err(_) => Err(ImError::Storage),
+        }
+    }
+
+    async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("conv_id").code()));
+        }
+        let limit = frame.limit.max(0) as i64;
+        let rows: Vec<(String, String, i64, String, String, i32, Vec<u8>, i32, i64)> =
+            sqlx::query_as(
+                "SELECT msg_id, conv_id, seq, sender_id, client_msg_id,
+                        msg_type, content, status, send_at
+                   FROM messages
+                  WHERE conv_id = $1 AND seq > $2
+                  ORDER BY seq ASC
+                  LIMIT $3",
+            )
+            .bind(&frame.conv_id)
+            .bind(frame.seq)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ImError::Storage)?;
+
+        let messages = rows
+            .into_iter()
+            .map(|(msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at)| {
+                PbMessage {
+                    msg_id,
+                    conv_id,
+                    seq,
+                    sender_id,
+                    client_msg_id,
+                    msg_type,
+                    content,
+                    status,
+                    timestamp: send_at,
+                }
+            })
+            .collect();
+
+        Ok(Frame {
+            cmd: Cmd::PullResult as i32,
+            seq: frame.seq,
+            conv_id: frame.conv_id,
+            messages,
+            ..Default::default()
+        })
+    }
+
+    async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.msg_id.is_empty() || frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("receipt").code()));
+        }
+        if ReceiptKind::from_i64(frame.receipt_kind as i64).is_err() {
+            return Ok(error_frame(ImError::invalid_argument("receipt_kind").code()));
+        }
+
+        sqlx::query(
+            "INSERT INTO conversation_members (conv_id, user_id, join_seq)
+             VALUES ($1, $2, 0)
+             ON CONFLICT (conv_id, user_id) DO NOTHING",
+        )
+        .bind(&frame.conv_id)
+        .bind(&frame.sender_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        sqlx::query(
+            "INSERT INTO receipts (msg_id, conv_id, user_id, kind, at)
+             VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (msg_id, user_id) DO UPDATE SET
+               kind = GREATEST(receipts.kind, EXCLUDED.kind),
+               at = GREATEST(receipts.at, EXCLUDED.at)",
+        )
+        .bind(&frame.msg_id)
+        .bind(&frame.conv_id)
+        .bind(&frame.sender_id)
+        .bind(frame.receipt_kind)
+        .bind(frame.timestamp.max(now_millis()))
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        Ok(Frame {
+            cmd: Cmd::ReceiptAck as i32,
+            msg_id: frame.msg_id,
+            conv_id: frame.conv_id,
+            seq: frame.seq,
+            ..Default::default()
+        })
+    }
+
+    async fn register_route(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        node_id: &str,
+        conn_id: &str,
+    ) -> Result<(), ImError> {
+        let mut conn = self.redis_conn().await?;
+        let key = format!("im:route:{user_id}");
+        // HASH: field=device_id, value=node_id|conn_id|last_seen，支持跨节点路由扩展。
+        let value = format!("{node_id}|{conn_id}|{}", now_millis());
+        let _: usize = redis::cmd("HSET")
+            .arg(&key)
+            .arg(device_id)
+            .arg(value)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let _: () = redis::cmd("EXPIRE")
+            .arg(&key)
+            .arg(ROUTE_TTL_SECS)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+
+        let presence = format!("im:presence:{user_id}:{device_id}");
+        let _: () = redis::cmd("SET")
+            .arg(presence)
+            .arg(now_millis())
+            .arg("EX")
+            .arg(PRESENCE_TTL_SECS)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+        Ok(())
+    }
+
+    async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
+        let mut conn = self.redis_conn().await?;
+        let key = format!("im:route:{user_id}");
+        let _: usize = redis::cmd("HDEL")
+            .arg(&key)
+            .arg(device_id)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let presence = format!("im:presence:{user_id}:{device_id}");
+        let _: usize = redis::cmd("DEL")
+            .arg(presence)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+        Ok(())
+    }
+
+    async fn route_targets(&self, user_id: &str) -> Result<Vec<RouteTarget>, ImError> {
+        let mut conn = self.redis_conn().await?;
+        let key = format!("im:route:{user_id}");
+        let entries: Vec<(String, String)> = redis::cmd("HGETALL")
+            .arg(key)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+
+        let mut targets = Vec::with_capacity(entries.len());
+        for (device_id, value) in entries {
+            let parts: Vec<&str> = value.split('|').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            targets.push(RouteTarget {
+                user_id: user_id.to_owned(),
+                device_id,
+                node_id: parts[0].to_owned(),
+                conn_id: parts[1].to_owned(),
+                last_seen: parts[2].parse().unwrap_or(0),
+            });
+        }
+        Ok(targets)
+    }
+
+    async fn conversation_members(&self, conv_id: &str) -> Result<Vec<String>, ImError> {
+        let members: Vec<(String,)> = sqlx::query_as(
+            "SELECT user_id FROM conversation_members WHERE conv_id = $1 ORDER BY user_id ASC",
+        )
+        .bind(conv_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(members.into_iter().map(|row| row.0).collect())
+    }
+
+    async fn publish_push(&self, node_id: &str, frame: &Frame) -> Result<(), ImError> {
+        let bytes = encode(frame)?;
+        let mut conn = self.redis_conn().await?;
+        let _: usize = redis::cmd("PUBLISH")
+            .arg(format!("im:push:{node_id}"))
+            .arg(bytes)
+            .query_async(&mut conn)
+            .await
+            .map_err(|_| ImError::Transport)?;
+        Ok(())
+    }
+
+    #[allow(deprecated)] // redis 0.27 的 PubSub 仍需要独立 Connection。
+    async fn subscribe_push(
+        &self,
+        node_id: &str,
+        registry: Arc<ConnectionRegistry>,
+    ) -> Result<(), ImError> {
+        let conn = self
+            .redis
+            .get_async_connection()
+            .await
+            .map_err(|_| ImError::Transport)?;
+        let mut pubsub = conn.into_pubsub();
+        pubsub
+            .subscribe(format!("im:push:{node_id}"))
+            .await
+            .map_err(|_| ImError::Transport)?;
+
+        let mut messages = pubsub.on_message();
+        while let Some(message) = messages.next().await {
+            let bytes: Vec<u8> = message.get_payload().map_err(|_| ImError::Transport)?;
+            if let Ok(frame) = decode(&bytes) {
+                // 帧里已带 target_conn_id，目标节点只需按本机注册表投递。
+                let target_conn_id = frame.target_conn_id.clone();
+                let _ = registry.send(&target_conn_id, frame);
+            }
+        }
+        Ok(())
+    }
+}
