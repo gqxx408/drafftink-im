@@ -46,6 +46,9 @@ pub struct PbMessage {
     pub status: i32,
     #[prost(int64, tag = "9")]
     pub timestamp: i64,
+    /// 被回复消息的 msg_id；空串表示普通消息。
+    #[prost(string, tag = "10")]
+    pub reply_to_msg_id: String,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -85,6 +88,9 @@ pub struct Frame {
     /// 非最活跃端静默推送，避免同一用户多端重复提醒。
     #[prost(bool, tag = "16")]
     pub silent: bool,
+    /// 回复引用；与普通消息正文分离，服务端只转发该 msg_id。
+    #[prost(string, tag = "17")]
+    pub reply_to_msg_id: String,
 }
 
 pub fn encode(frame: &Frame) -> Result<Vec<u8>, ImError> {
@@ -176,6 +182,7 @@ pub fn to_proto(msg: &Message) -> PbMessage {
         content: msg.content.clone(),
         status: msg.status.as_i64() as i32,
         timestamp: msg.send_at,
+        reply_to_msg_id: msg.reply_to.clone().unwrap_or_default(),
     }
 }
 
@@ -190,6 +197,11 @@ pub fn from_proto(pb: &PbMessage) -> Message {
         content: pb.content.clone(),
         status: MessageStatus::from_i64(pb.status as i64).unwrap_or(MessageStatus::Sent),
         send_at: pb.timestamp,
+        reply_to: if pb.reply_to_msg_id.is_empty() {
+            None
+        } else {
+            Some(pb.reply_to_msg_id.clone())
+        },
     }
 }
 
@@ -232,8 +244,11 @@ mod tests {
             content: vec![9, 8, 7],
             status: MessageStatus::Sent,
             send_at: 99,
+            reply_to: Some("parent-msg".into()),
         };
-        assert_eq!(from_proto(&to_proto(&msg)), msg);
+        let roundtrip = from_proto(&to_proto(&msg));
+        assert_eq!(roundtrip, msg);
+        assert_eq!(roundtrip.reply_to.as_deref(), Some("parent-msg"));
     }
 
     #[test]

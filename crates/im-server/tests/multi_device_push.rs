@@ -62,6 +62,7 @@ fn message_and_receipt_fanout_to_online_devices() {
         content: vec![4, 5, 6],
         status: MessageStatus::Sending,
         send_at: 42,
+        reply_to: None,
     };
 
     let ack = teacher.send_message(&msg).unwrap();

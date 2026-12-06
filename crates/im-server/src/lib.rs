@@ -2,7 +2,11 @@
 //!
 //! 帧协议与客户端完全解耦；内存后端仅用于测试与离线演示。
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    env, fs::File, io::BufReader,
+    sync::Arc,
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{ImError, MessageStatus};
@@ -20,6 +24,7 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
 
+pub mod admin;
 pub mod pg_redis;
 pub mod store;
 
@@ -30,7 +35,43 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 
 fn tls_config() -> Result<ServerConfig, ImError> {
-    // 开发期自签证书：仅绑定 localhost，生产应换校内 CA 签发的证书。
+    let cert_path = env::var("IM_TLS_CERT_PEM")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    let key_path = env::var("IM_TLS_KEY_PEM")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+
+    match (cert_path, key_path) {
+        (Some(cert_path), Some(key_path)) => tls_from_pem(&cert_path, &key_path),
+        (None, None) => tls_self_signed(),
+        _ => Err(ImError::invalid_argument("tls")),
+    }
+}
+
+/// 生产/容器部署：从挂载的 PEM 文件加载校内 CA 签发的证书。
+fn tls_from_pem(cert_path: &str, key_path: &str) -> Result<ServerConfig, ImError> {
+    let mut cert_reader = BufReader::new(File::open(cert_path).map_err(|_| ImError::Crypto)?);
+    let certs = rustls_pemfile::certs(&mut cert_reader)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| ImError::Crypto)?;
+    if certs.is_empty() {
+        return Err(ImError::Crypto);
+    }
+
+    let mut key_reader = BufReader::new(File::open(key_path).map_err(|_| ImError::Crypto)?);
+    let key = rustls_pemfile::private_key(&mut key_reader)
+        .map_err(|_| ImError::Crypto)?
+        .ok_or(ImError::Crypto)?;
+
+    ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|_| ImError::Crypto)
+}
+
+/// 本地开发回退：自签证书只包含 localhost，生产不要依赖它。
+fn tls_self_signed() -> Result<ServerConfig, ImError> {
     let certified =
         generate_simple_self_signed(vec!["localhost".to_owned()]).map_err(|_| ImError::Crypto)?;
     let cert = CertificateDer::from(certified.cert.der().to_vec());
@@ -135,6 +176,7 @@ async fn handle_connection(
                                 let sender = frame.sender_id.clone();
                                 let client_msg_id = frame.client_msg_id.clone();
                                 let payload = frame.payload.clone();
+                                let reply_to_msg_id = frame.reply_to_msg_id.clone();
                                 let msg_type = if frame.msg_type == 0 { 1 } else { frame.msg_type };
                                 match state.on_send_message(frame).await {
                                     Ok(response) => {
@@ -148,6 +190,7 @@ async fn handle_connection(
                                             content: payload,
                                             status: MessageStatus::Sent.as_i64() as i32,
                                             timestamp: response.timestamp,
+                                            reply_to_msg_id,
                                         };
                                         // ACK 之后再扇出，推送失败不影响消息本身。
                                         send_frame(response);

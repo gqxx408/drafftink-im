@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use im_ports::{ImError, MessageStatus, ReceiptKind};
+use im_ports::{Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind};
 use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
 use redis::Client;
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -31,9 +31,11 @@ CREATE TABLE IF NOT EXISTS messages (
   content       BYTEA NOT NULL,
   status        INTEGER NOT NULL,
   send_at       BIGINT NOT NULL,
+  reply_to_msg_id TEXT,
   CONSTRAINT uq_messages_conv_seq UNIQUE (conv_id, seq),
   CONSTRAINT uq_messages_client UNIQUE (sender_id, client_msg_id)
 );
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_msg_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_messages_pull ON messages (conv_id, seq);
 
 CREATE TABLE IF NOT EXISTS receipts (
@@ -69,11 +71,17 @@ impl PgRedisStore {
             .max_connections(10)
             .connect(database_url)
             .await
-            .map_err(|_| ImError::Storage)?;
+            .map_err(|err| {
+                eprintln!("[pg] connect failed: {err}");
+                ImError::Storage
+            })?;
         sqlx::raw_sql(SCHEMA)
             .execute(&pool)
             .await
-            .map_err(|_| ImError::Storage)?;
+            .map_err(|err| {
+                eprintln!("[pg] schema failed: {err}");
+                ImError::Storage
+            })?;
 
         let redis = Client::open(redis_url).map_err(|_| ImError::Transport)?;
         let mut conn = redis
@@ -201,8 +209,9 @@ impl ServerStore for PgRedisStore {
 
         let inserted = sqlx::query(
             "INSERT INTO messages
-               (msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+               (msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at,
+                reply_to_msg_id)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
         )
         .bind(&msg_id)
         .bind(&frame.conv_id)
@@ -213,6 +222,11 @@ impl ServerStore for PgRedisStore {
         .bind(&frame.payload)
         .bind(MessageStatus::Sent.as_i64())
         .bind(at)
+        .bind(if frame.reply_to_msg_id.is_empty() {
+            None::<&str>
+        } else {
+            Some(frame.reply_to_msg_id.as_str())
+        })
         .execute(&mut *tx)
         .await;
 
@@ -236,10 +250,10 @@ impl ServerStore for PgRedisStore {
             return Ok(error_frame(ImError::invalid_argument("conv_id").code()));
         }
         let limit = frame.limit.max(0) as i64;
-        let rows: Vec<(String, String, i64, String, String, i32, Vec<u8>, i32, i64)> =
+        let rows: Vec<(String, String, i64, String, String, i32, Vec<u8>, i32, i64, Option<String>)> =
             sqlx::query_as(
                 "SELECT msg_id, conv_id, seq, sender_id, client_msg_id,
-                        msg_type, content, status, send_at
+                        msg_type, content, status, send_at, reply_to_msg_id
                    FROM messages
                   WHERE conv_id = $1 AND seq > $2
                   ORDER BY seq ASC
@@ -254,19 +268,22 @@ impl ServerStore for PgRedisStore {
 
         let messages = rows
             .into_iter()
-            .map(|(msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at)| {
-                PbMessage {
-                    msg_id,
-                    conv_id,
-                    seq,
-                    sender_id,
-                    client_msg_id,
-                    msg_type,
-                    content,
-                    status,
-                    timestamp: send_at,
-                }
-            })
+            .map(
+                |(msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at, reply_to)| {
+                    PbMessage {
+                        msg_id,
+                        conv_id,
+                        seq,
+                        sender_id,
+                        client_msg_id,
+                        msg_type,
+                        content,
+                        status,
+                        timestamp: send_at,
+                        reply_to_msg_id: reply_to.unwrap_or_default(),
+                    }
+                },
+            )
             .collect();
 
         Ok(Frame {
@@ -453,5 +470,83 @@ impl ServerStore for PgRedisStore {
             }
         }
         Ok(())
+    }
+
+    async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT conv_id, max_seq, last_msg_at FROM conversations \
+             ORDER BY last_msg_at DESC LIMIT 200",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        Ok(rows
+            .into_iter()
+            .map(|(conv_id, max_seq, last_msg_at)| Conversation {
+                conv_id: conv_id.clone(),
+                conv_key: conv_id.clone(),
+                kind: if conv_id.starts_with("g_") {
+                    ConversationKind::Group
+                } else {
+                    ConversationKind::Single
+                },
+                title: conv_id.clone(),
+                max_seq,
+                last_msg_at,
+                join_seq: 0,
+                unread: 0,
+            })
+            .collect())
+    }
+
+    async fn list_messages(&self, conv_id: &str, limit: i64) -> Result<Vec<Message>, ImError> {
+        let rows: Vec<(String, String, i64, String, String, i32, Vec<u8>, i32, i64, Option<String>)> =
+            sqlx::query_as(
+                "SELECT msg_id, conv_id, seq, sender_id, client_msg_id,
+                        msg_type, content, status, send_at, reply_to_msg_id
+                   FROM messages
+                  WHERE conv_id = $1
+                  ORDER BY seq DESC
+                  LIMIT $2",
+            )
+            .bind(conv_id)
+            .bind(limit.max(0))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| ImError::Storage)?;
+
+        Ok(rows
+            .into_iter()
+            .rev()
+            .map(
+                |(msg_id, conv_id, seq, sender_id, client_msg_id, msg_type, content, status, send_at, reply_to)| {
+                    Message {
+                        msg_id,
+                        conv_id,
+                        seq,
+                        sender_id,
+                        client_msg_id,
+                        msg_type,
+                        content,
+                        status: MessageStatus::from_i64(status as i64)
+                            .unwrap_or(MessageStatus::Sent),
+                        send_at,
+                        reply_to: reply_to.filter(|id| !id.is_empty()),
+                    }
+                },
+            )
+            .collect())
+    }
+
+    async fn list_users(&self) -> Result<Vec<String>, ImError> {
+        let rows: Vec<(String,)> = sqlx::query_as(
+            "SELECT DISTINCT user_id FROM conversation_members \
+             UNION SELECT DISTINCT sender_id FROM messages ORDER BY 1",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(rows.into_iter().map(|(user,)| user).collect())
     }
 }

@@ -104,6 +104,7 @@ async fn cross_node_message_is_published_and_delivered_by_target_node() {
         content: vec![7, 8, 9],
         status: MessageStatus::Sent.as_i64() as i32,
         timestamp: 2026,
+        reply_to_msg_id: String::new(),
     };
 
     node_a.fanout_message(conv_id, "teacher", &pb).await.unwrap();

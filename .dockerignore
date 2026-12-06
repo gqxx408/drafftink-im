@@ -1,0 +1,12 @@
+.git/
+.workbuddy/
+target/
+node_modules/
+web/node_modules/
+web/dist/
+apps/desktop-tauri/gen/
+apps/desktop-tauri/target/
+*.log
+.env
+.env.*
+.DS_Store

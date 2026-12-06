@@ -71,6 +71,7 @@ fn pg_redis_wss_send_pull_receipt_and_route() {
         content: vec![9, 8, 7],
         status: MessageStatus::Sending,
         send_at: 2026,
+        reply_to: None,
     };
 
     let ack = transport.send_message(&msg).unwrap();

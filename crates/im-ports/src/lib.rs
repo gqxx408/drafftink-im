@@ -123,7 +123,7 @@ pub struct MemberState {
 }
 
 /// 存储中的消息：content 为已加密密文，只有 im-core 会解密成 MessageView。
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
     pub msg_id: MsgId,
@@ -136,6 +136,8 @@ pub struct Message {
     pub content: Vec<u8>,
     pub status: MessageStatus,
     pub send_at: i64,
+    /// 被回复消息的 msg_id；None 表示普通消息。随密文一起持久化，服务端不解读内容。
+    pub reply_to: Option<MsgId>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -146,6 +148,99 @@ pub struct Receipt {
     pub user_id: UserId,
     pub kind: ReceiptKind,
     pub at: i64,
+}
+
+/// 图片/文件消息的载荷：序列化为 JSON 后再加密，服务端只转发密文。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentPayload {
+    pub name: String,
+    pub mime: String,
+    #[serde(default)]
+    pub size: i64,
+    /// 旧版消息：完整 Data URL 存在加密载荷里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    /// 新版消息：只存对象存储 key，文件密文在对象存储里。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+}
+
+/// 解密后交给前端的附件视图。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentView {
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    /// 旧版消息内联的 Data URL。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_url: Option<String>,
+    /// 新版消息引用的对象存储 key。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key: Option<String>,
+}
+
+/// 发送对象存储附件时的引用描述；不含文件字节。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentRef {
+    pub msg_type: i32,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub object_key: String,
+}
+
+/// 转发快照：只保留展示所需文本与附件引用，不复制密钥或原始密文。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardItem {
+    pub sender_id: UserId,
+    pub send_at: i64,
+    pub msg_type: i32,
+    pub content_text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachment: Option<AttachmentView>,
+}
+
+/// 单条 / 合并转发的加密载荷。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardPayload {
+    pub title: String,
+    pub items: Vec<ForwardItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_msg_id: Option<MsgId>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ForwardView {
+    pub title: String,
+    pub items: Vec<ForwardItem>,
+}
+
+/// 语音消息的加密载荷：音频密文在对象存储，消息只存引用。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoicePayload {
+    pub duration_ms: i64,
+    pub mime: String,
+    pub size: i64,
+    pub object_key: String,
+}
+
+pub type VoiceView = VoicePayload;
+
+/// 发送语音时的引用描述；不含音频字节。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceRef {
+    pub duration_ms: i64,
+    pub mime: String,
+    pub size: i64,
+    pub object_key: String,
 }
 
 /// 交给前端的视图：密文已解密，且不暴露任何密钥材料。
@@ -161,6 +256,10 @@ pub struct MessageView {
     pub content_text: String,
     pub status: MessageStatus,
     pub send_at: i64,
+    pub reply_to: Option<MsgId>,
+    pub attachment: Option<AttachmentView>,
+    pub forward: Option<ForwardView>,
+    pub voice: Option<VoiceView>,
     pub receipts: Vec<Receipt>,
 }
 
@@ -264,6 +363,13 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 pub trait Cipher: Send + Sync {
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, ImError>;
     fn decrypt(&self, cipher_text: &[u8]) -> Result<Vec<u8>, ImError>;
+}
+
+/// 对象存储端口：只传字节，不理解消息语义；密钥与凭据由 adapter 持有。
+pub trait ObjectStore: Send + Sync {
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ImError>;
+    fn get(&self, key: &str) -> Result<Vec<u8>, ImError>;
+    fn delete(&self, key: &str) -> Result<(), ImError>;
 }
 
 /// 稳定错误码：前端按 code 分支，message 仅用于展示。

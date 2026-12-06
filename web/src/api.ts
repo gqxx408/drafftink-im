@@ -3,12 +3,21 @@ import { listen } from '@tauri-apps/api/event'
 import type {
   BootstrapDto,
   Conversation,
+  ForwardItem,
   MessageBatchEvent,
   MessageView,
 } from './types'
 
 export const EVENT_MESSAGE = 'im://message'
 export const EVENT_CONVERSATIONS = 'im://conversations'
+
+export function getServerUrl(): Promise<string | null> {
+  return invoke<string | null>('server_url')
+}
+
+export function setServerUrl(url: string): Promise<void> {
+  return invoke<void>('set_server_url', { url })
+}
 
 export function bootstrap(): Promise<BootstrapDto> {
   return invoke<BootstrapDto>('bootstrap')
@@ -19,27 +28,93 @@ export function listConversations(): Promise<Conversation[]> {
 }
 
 export function listMessages(convId: string, limit = 200): Promise<MessageView[]> {
-  return invoke<MessageView[]>('list_messages', { conv_id: convId, limit })
+  return invoke<MessageView[]>('list_messages', { convId, limit })
 }
 
 export function syncConversation(convId: string, limit = 100): Promise<MessageView[]> {
-  return invoke<MessageView[]>('sync_conversation', { conv_id: convId, limit })
+  return invoke<MessageView[]>('sync_conversation', { convId, limit })
 }
 
-export function sendText(convId: string, text: string): Promise<MessageView> {
-  return invoke<MessageView>('send_text', { conv_id: convId, text })
+export function sendText(
+  convId: string,
+  text: string,
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_text', {
+    convId,
+    text,
+    replyTo: replyTo ?? null,
+  })
+}
+
+export function sendAttachment(
+  convId: string,
+  msgType: number,
+  name: string,
+  mime: string,
+  bytes: Uint8Array,
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_attachment', {
+    convId,
+    attachment: {
+      msgType,
+      name,
+      mime,
+      bytes,
+      replyTo: replyTo ?? null,
+    },
+  })
+}
+
+export function getAttachment(convId: string, msgId: string): Promise<Uint8Array> {
+  return invoke<Uint8Array>('get_attachment', { convId, msgId })
+}
+
+export function sendForward(
+  convId: string,
+  title: string,
+  items: ForwardItem[],
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_forward', {
+    convId,
+    payload: { title, items, sourceMsgId: null },
+    replyTo: replyTo ?? null,
+  })
+}
+
+export function sendVoice(
+  convId: string,
+  bytes: Uint8Array,
+  durationMs: number,
+  mime: string,
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_voice', {
+    convId,
+    voice: { bytes, durationMs, mime, replyTo: replyTo ?? null },
+  })
+}
+
+export function getVoice(convId: string, msgId: string): Promise<Uint8Array> {
+  return invoke<Uint8Array>('get_voice', { convId, msgId })
+}
+
+export function recallMessage(convId: string, msgId: string): Promise<MessageView> {
+  return invoke<MessageView>('recall_message', { convId, msgId })
 }
 
 export function markRead(convId: string): Promise<Conversation[]> {
-  return invoke<Conversation[]>('mark_read', { conv_id: convId })
+  return invoke<Conversation[]>('mark_read', { convId })
 }
 
 export function confirmMessage(convId: string, msgId: string): Promise<MessageView> {
-  return invoke<MessageView>('confirm_message', { conv_id: convId, msg_id: msgId })
+  return invoke<MessageView>('confirm_message', { convId, msgId })
 }
 
 export function demoPeerReply(convId: string, text: string): Promise<MessageView> {
-  return invoke<MessageView>('demo_peer_reply', { conv_id: convId, text })
+  return invoke<MessageView>('demo_peer_reply', { convId, text })
 }
 
 export function listenMessages(handler: (event: MessageBatchEvent) => void) {

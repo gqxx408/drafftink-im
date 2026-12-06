@@ -21,6 +21,34 @@ export interface Receipt {
   at: number
 }
 
+export interface AttachmentView {
+  name: string
+  mime: string
+  size: number
+  dataUrl?: string | null
+  objectKey?: string | null
+}
+
+export interface ForwardItem {
+  senderId: string
+  sendAt: number
+  msgType: number
+  contentText: string
+  attachment?: AttachmentView | null
+}
+
+export interface ForwardView {
+  title: string
+  items: ForwardItem[]
+}
+
+export interface VoiceView {
+  durationMs: number
+  mime: string
+  size: number
+  objectKey: string
+}
+
 export interface MessageView {
   msgId: string
   convId: string
@@ -31,6 +59,10 @@ export interface MessageView {
   contentText: string
   status: MessageStatus
   sendAt: number
+  replyTo: string | null
+  attachment: AttachmentView | null
+  forward: ForwardView | null
+  voice: VoiceView | null
   receipts: Receipt[]
 }
 

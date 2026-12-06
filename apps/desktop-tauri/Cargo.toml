@@ -13,6 +13,7 @@ im-ports = { workspace = true }
 im-protocol = { workspace = true }
 im-core = { workspace = true }
 im-storage-sqlite = { workspace = true }
+im-storage-object = { workspace = true }
 im-transport = { workspace = true }
 im-crypto = { workspace = true }
 serde = { workspace = true }

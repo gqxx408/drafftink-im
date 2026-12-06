@@ -7,8 +7,9 @@ use std::sync::Arc;
 use chrono::Utc;
 use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
-    Cipher, Conversation, ConversationKind, ImError, Message, MessageStatus, MessageStore,
-    MessageView, Receipt, ReceiptKind, Transport, UserId,
+    AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
+    ForwardPayload, ForwardView, ImError, Message, MessageStatus, MessageStore, MessageView,
+    Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef,
 };
 use uuid::Uuid;
 
@@ -90,9 +91,148 @@ where
 
     /// 发送一条文本消息。返回时已完成 ACK，组装层随后 emit 事件。
     pub fn send_text(&self, conv_id: &str, text: &str) -> Result<MessageView, ImError> {
+        self.send_reply(conv_id, text, None)
+    }
+
+    /// 发送一条带回复引用的文本消息；reply_to 为被引用的 msg_id。
+    pub fn send_reply(
+        &self,
+        conv_id: &str,
+        text: &str,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
         if text.trim().is_empty() {
             return Err(ImError::invalid_argument("text"));
         }
+        self.send_encrypted(conv_id, 1, text.as_bytes().to_vec(), reply_to)
+    }
+
+    /// 发送图片(msg_type=2)或文件(msg_type=3)。载荷 JSON 加密后才落库/传输。
+    pub fn send_attachment(
+        &self,
+        conv_id: &str,
+        msg_type: i32,
+        name: &str,
+        mime: &str,
+        data_url: &str,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if !matches!(msg_type, 2 | 3) {
+            return Err(ImError::invalid_argument("msgType"));
+        }
+        if name.trim().is_empty() || data_url.is_empty() {
+            return Err(ImError::invalid_argument("attachment"));
+        }
+        // 防止超大 Data URL 把 SQLite 与 WSS 打满；8 MiB 足够课堂图片/文档。
+        if data_url.len() > 8 * 1024 * 1024 {
+            return Err(ImError::invalid_argument("attachment"));
+        }
+        let size = ((data_url.len() as f64) * 3.0 / 4.0) as i64;
+        let payload = AttachmentPayload {
+            name: name.to_owned(),
+            mime: mime.to_owned(),
+            size,
+            data_url: Some(data_url.to_owned()),
+            object_key: None,
+        };
+        let json = serde_json::to_vec(&payload).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, msg_type, json, reply_to)
+    }
+
+    /// 对象存储版：消息载荷只保留 key，密文由调用方先上传到对象存储。
+    pub fn send_attachment_ref(
+        &self,
+        conv_id: &str,
+        attachment: &AttachmentRef,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if !matches!(attachment.msg_type, 2 | 3) {
+            return Err(ImError::invalid_argument("msgType"));
+        }
+        if attachment.name.trim().is_empty()
+            || attachment.object_key.is_empty()
+            || attachment.size < 0
+        {
+            return Err(ImError::invalid_argument("attachment"));
+        }
+        let payload = AttachmentPayload {
+            name: attachment.name.clone(),
+            mime: attachment.mime.clone(),
+            size: attachment.size,
+            data_url: None,
+            object_key: Some(attachment.object_key.clone()),
+        };
+        let json = serde_json::to_vec(&payload).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, attachment.msg_type, json, reply_to)
+    }
+
+    /// 转发消息：单条 msgType=4，合并转发 msgType=5；载荷只含展示快照。
+    pub fn send_forward(
+        &self,
+        conv_id: &str,
+        payload: &ForwardPayload,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if payload.items.is_empty() {
+            return Err(ImError::invalid_argument("forward"));
+        }
+        let msg_type = if payload.items.len() == 1 { 4 } else { 5 };
+        let json = serde_json::to_vec(payload).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, msg_type, json, reply_to)
+    }
+
+    /// 语音消息：音频密文已上传对象存储，消息只存引用。
+    pub fn send_voice_ref(
+        &self,
+        conv_id: &str,
+        voice: &VoiceRef,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if voice.object_key.is_empty() || voice.duration_ms < 0 || voice.size < 0 {
+            return Err(ImError::invalid_argument("voice"));
+        }
+        let payload = VoicePayload {
+            duration_ms: voice.duration_ms,
+            mime: voice.mime.clone(),
+            size: voice.size,
+            object_key: voice.object_key.clone(),
+        };
+        let json = serde_json::to_vec(&payload).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, 6, json, reply_to)
+    }
+
+    /// 撤回：发送 tombstone 消息（msgType=7），reply_to 指向被撤回消息。
+    /// 前端按 tombstone 派生撤回状态，不改既有消息行，避免破坏序号与回执。
+    pub fn recall_message(
+        &self,
+        conv_id: &str,
+        target_msg_id: &str,
+    ) -> Result<MessageView, ImError> {
+        let target = self
+            .store
+            .get_message(target_msg_id)?
+            .ok_or(ImError::NotFound)?;
+        if target.conv_id != conv_id || target.sender_id != self.me {
+            return Err(ImError::invalid_argument("recall"));
+        }
+        let already = self
+            .store
+            .list_messages(conv_id, 0, 500)?
+            .iter()
+            .any(|msg| msg.msg_type == 7 && msg.reply_to.as_deref() == Some(target_msg_id));
+        if already {
+            return Err(ImError::Conflict);
+        }
+        self.send_encrypted(conv_id, 7, b"recalled".to_vec(), Some(target_msg_id))
+    }
+
+    fn send_encrypted(
+        &self,
+        conv_id: &str,
+        msg_type: i32,
+        plain: Vec<u8>,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
         // 确认会话存在，避免向孤立会话写消息。
         self.store
             .get_conversation(conv_id)?
@@ -101,17 +241,18 @@ where
         let now = Utc::now().timestamp_millis();
         let msg_id = Uuid::new_v4().to_string();
         let client_msg_id = Uuid::new_v4().to_string();
-        let content = self.cipher.encrypt(text.as_bytes())?;
+        let content = self.cipher.encrypt(&plain)?;
         let msg = Message {
             msg_id: msg_id.clone(),
             conv_id: conv_id.to_owned(),
             seq: 0,
             sender_id: self.me.clone(),
             client_msg_id,
-            msg_type: 1,
+            msg_type,
             content,
             status: MessageStatus::Sending,
             send_at: now,
+            reply_to: reply_to.map(str::to_owned),
         };
 
         // 1) 先落库（含幂等键），失败时不进入网络。
@@ -277,6 +418,53 @@ where
 
     fn to_view(&self, msg: &Message) -> Result<MessageView, ImError> {
         let plain = self.cipher.decrypt(&msg.content)?;
+        let (content_text, attachment, forward, voice) = match msg.msg_type {
+            2 | 3 => {
+                let payload: AttachmentPayload =
+                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("attachment"))?;
+                let label = if msg.msg_type == 2 { "[图片]" } else { "[文件]" };
+                (
+                    format!("{} {}", label, payload.name),
+                    Some(AttachmentView {
+                        name: payload.name,
+                        mime: payload.mime,
+                        size: payload.size,
+                        data_url: payload.data_url,
+                        object_key: payload.object_key,
+                    }),
+                    None,
+                    None,
+                )
+            }
+            4 | 5 => {
+                let payload: ForwardPayload =
+                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("forward"))?;
+                let count = payload.items.len();
+                let text = format!("[{}]（{} 条）", payload.title, count);
+                (
+                    text,
+                    None,
+                    Some(ForwardView {
+                        title: payload.title,
+                        items: payload.items,
+                    }),
+                    None,
+                )
+            }
+            6 => {
+                let payload: VoicePayload =
+                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("voice"))?;
+                let seconds = payload.duration_ms / 1000;
+                (
+                    format!("[语音] {} 秒", seconds),
+                    None,
+                    None,
+                    Some(payload),
+                )
+            }
+            7 => ("[消息已撤回]".to_owned(), None, None, None),
+            _ => (String::from_utf8_lossy(&plain).into_owned(), None, None, None),
+        };
         let receipts = self
             .store
             .list_receipts(&msg.conv_id)?
@@ -291,9 +479,13 @@ where
             sender_id: msg.sender_id.clone(),
             client_msg_id: msg.client_msg_id.clone(),
             msg_type: msg.msg_type,
-            content_text: String::from_utf8_lossy(&plain).into_owned(),
+            content_text,
             status: msg.status,
             send_at: msg.send_at,
+            reply_to: msg.reply_to.clone(),
+            attachment,
+            forward,
+            voice,
             receipts,
         })
     }
@@ -303,6 +495,7 @@ where
 mod tests {
     use super::*;
     use im_crypto::Aes256GcmCipher;
+    use im_ports::ForwardItem;
     use im_storage_sqlite::SqliteMessageStore;
     use im_transport::LoopbackTransport;
 
@@ -416,6 +609,127 @@ mod tests {
             .receipts
             .iter()
             .any(|r| r.kind == ReceiptKind::Confirmed && r.user_id == "student_9"));
+    }
+
+    #[test]
+    fn reply_to_survives_local_send_and_list() {
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_reply", "学生 回复")
+            .unwrap();
+        let first = svc.send_text(&conv.conv_id, "作业什么时候交？").unwrap();
+
+        let reply = svc
+            .send_reply(&conv.conv_id, "明天交", Some(&first.msg_id))
+            .unwrap();
+        assert_eq!(reply.reply_to.as_deref(), Some(first.msg_id.as_str()));
+
+        let list = svc.list_messages(&conv.conv_id, 10).unwrap();
+        let stored = list.iter().find(|m| m.msg_id == reply.msg_id).unwrap();
+        assert_eq!(stored.reply_to.as_deref(), Some(first.msg_id.as_str()));
+    }
+
+    #[test]
+    fn attachment_round_trip_is_encrypted_and_summarized() {
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_file", "学生 文件")
+            .unwrap();
+        let view = svc
+            .send_attachment(
+                &conv.conv_id,
+                3,
+                "作业.docx",
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "data:application/octet-stream;base64,aGVsbG8=",
+                None,
+            )
+            .unwrap();
+
+        assert_eq!(view.msg_type, 3);
+        assert_eq!(view.content_text, "[文件] 作业.docx");
+        let attachment = view.attachment.as_ref().unwrap();
+        assert_eq!(attachment.name, "作业.docx");
+        assert!(attachment.size > 0);
+
+        let list = svc.list_messages(&conv.conv_id, 10).unwrap();
+        let stored = list.iter().find(|m| m.msg_id == view.msg_id).unwrap();
+        assert_eq!(stored.msg_type, 3);
+        assert_eq!(stored.content_text, "[文件] 作业.docx");
+    }
+
+    #[test]
+    fn attachment_ref_stores_key_instead_of_bytes() {
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_object", "学生 对象存储")
+            .unwrap();
+        let reference = AttachmentRef {
+            msg_type: 2,
+            name: "课堂.png".into(),
+            mime: "image/png".into(),
+            size: 2048,
+            object_key: "attachments/test.bin".into(),
+        };
+        let view = svc
+            .send_attachment_ref(&conv.conv_id, &reference, None)
+            .unwrap();
+
+        assert_eq!(view.content_text, "[图片] 课堂.png");
+        let attachment = view.attachment.as_ref().unwrap();
+        assert_eq!(attachment.object_key.as_deref(), Some("attachments/test.bin"));
+        assert_eq!(attachment.data_url, None);
+        assert_eq!(attachment.size, 2048);
+    }
+
+    #[test]
+    fn forward_voice_and_recall_round_trip() {
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_forward", "学生 转发")
+            .unwrap();
+        let original = svc.send_text(&conv.conv_id, "原文").unwrap();
+
+        let item = ForwardItem {
+            sender_id: original.sender_id.clone(),
+            send_at: original.send_at,
+            msg_type: 1,
+            content_text: original.content_text.clone(),
+            attachment: None,
+        };
+        let forwarded = svc
+            .send_forward(
+                &conv.conv_id,
+                &ForwardPayload {
+                    title: "合并转发".into(),
+                    items: vec![item],
+                    source_msg_id: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(forwarded.msg_type, 4);
+        assert_eq!(forwarded.forward.as_ref().unwrap().items.len(), 1);
+
+        let voice = svc
+            .send_voice_ref(
+                &conv.conv_id,
+                &VoiceRef {
+                    duration_ms: 3200,
+                    mime: "audio/webm".into(),
+                    size: 1024,
+                    object_key: "voices/test.bin".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(voice.msg_type, 6);
+        assert_eq!(voice.voice.as_ref().unwrap().duration_ms, 3200);
+
+        let recalled = svc.recall_message(&conv.conv_id, &original.msg_id).unwrap();
+        assert_eq!(recalled.msg_type, 7);
+        assert_eq!(recalled.reply_to.as_deref(), Some(original.msg_id.as_str()));
+        assert!(svc.recall_message(&conv.conv_id, &original.msg_id).is_err());
     }
 
     #[test]

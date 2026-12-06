@@ -9,6 +9,8 @@
     "web:typecheck": "npm --prefix web run typecheck",
     "tauri:dev": "npm --prefix web install && cd apps/desktop-tauri && node ../../web/node_modules/@tauri-apps/cli/tauri.js dev",
     "tauri:build": "npm run web:build && cd apps/desktop-tauri && node ../../web/node_modules/@tauri-apps/cli/tauri.js build",
+    "tauri:dev:server": "npm --prefix web install && cd apps/desktop-tauri && IM_SERVER_URL=wss://127.0.0.1:9443 IM_USER_ID=teacher_1 node ../../web/node_modules/@tauri-apps/cli/tauri.js dev",
+    "build:installer": "bash scripts/build-windows-installer.sh nsis",
     "server:start": "cargo run --release -p im-server",
     "deps:up": "docker compose up -d",
     "deps:down": "docker compose down",

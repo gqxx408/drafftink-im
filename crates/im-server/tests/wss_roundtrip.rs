@@ -36,6 +36,7 @@ fn message(client_msg_id: &str) -> Message {
         content: vec![1, 2, 3, 4],
         status: MessageStatus::Sending,
         send_at: 1234,
+        reply_to: None,
     }
 }
 

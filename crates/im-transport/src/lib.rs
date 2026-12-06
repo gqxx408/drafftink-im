@@ -76,6 +76,7 @@ impl LoopbackTransport {
             content,
             status: MessageStatus::Sent,
             send_at: Utc::now().timestamp_millis(),
+            reply_to: None,
         };
         state
             .messages
@@ -276,7 +277,10 @@ impl WsTransport {
                 resp: resp_tx,
             })
             .map_err(|_| ImError::Transport)?;
-        resp_rx.recv().map_err(|_| ImError::Transport)?
+        // 后台连接线程若启动失败，不能让调用方永久阻塞。
+        resp_rx
+            .recv_timeout(Duration::from_secs(10))
+            .map_err(|_| ImError::Transport)?
     }
 }
 
@@ -291,6 +295,7 @@ impl Transport for WsTransport {
             timestamp: msg.send_at,
             payload: msg.content.clone(),
             msg_type: msg.msg_type,
+            reply_to_msg_id: msg.reply_to.clone().unwrap_or_default(),
             ..Default::default()
         };
         let response = self.rpc(frame, Cmd::MessageAck)?;
@@ -489,6 +494,7 @@ mod tests {
             content: vec![1],
             status: MessageStatus::Sending,
             send_at: 1,
+            reply_to: None,
         }
     }
 

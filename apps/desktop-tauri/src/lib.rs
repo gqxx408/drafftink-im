@@ -4,8 +4,9 @@ use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
 
 use im_core::ImService;
 use im_crypto::Aes256GcmCipher;
-use im_ports::{ImError, MessageBatchEvent, ReceiptKind, Transport};
+use im_ports::{Cipher, ImError, MessageBatchEvent, ObjectStore, ReceiptKind, Transport};
 use im_protocol::{frame_cmd, Cmd};
+use im_storage_object::{InMemoryObjectStore, S3ObjectStore};
 use im_storage_sqlite::SqliteMessageStore;
 use im_transport::{LoopbackTransport, WsTransport};
 use tauri::{AppHandle, Builder, Emitter, Manager};
@@ -32,10 +33,16 @@ pub fn run() {
             let cipher = Arc::new(Aes256GcmCipher::new(key));
             let store = Arc::new(SqliteMessageStore::open(data_dir.join("im.sqlite3"))?);
 
-            // IM_SERVER_URL 存在即走真实 WSS；缺省时用 loopback 离线演示。
+            // 优先级：环境变量 > 用户在启动弹窗保存的配置 > loopback 离线演示。
             let server_url = std::env::var("IM_SERVER_URL")
                 .ok()
-                .filter(|url| !url.trim().is_empty());
+                .filter(|url| !url.trim().is_empty())
+                .or_else(|| {
+                    fs::read_to_string(data_dir.join("server-url.txt"))
+                        .ok()
+                        .map(|url| url.trim().to_owned())
+                        .filter(|url| !url.is_empty())
+                });
             let (transport, demo_transport, ws_transport): TransportBundle = match server_url {
                 Some(url) => {
                     let user_id =
@@ -51,6 +58,15 @@ pub fn run() {
                 }
             };
 
+            // 配置 IM_OBJECT_ENDPOINT 等变量时走 S3/MinIO；否则进程内存储，便于离线演示。
+            let object_store: Arc<dyn ObjectStore> =
+                if std::env::var("IM_OBJECT_ENDPOINT").is_ok() {
+                    Arc::new(S3ObjectStore::from_env()?)
+                } else {
+                    Arc::new(InMemoryObjectStore::default())
+                };
+            let cipher_for_state: Arc<dyn Cipher> = cipher.clone();
+
             let service = Arc::new(ImService::new(
                 store,
                 Arc::new(transport),
@@ -64,17 +80,27 @@ pub fn run() {
 
             app.manage(state::AppState {
                 service,
+                cipher: cipher_for_state,
+                object_store,
                 demo_transport,
                 ws_transport,
             });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::server_url,
+            commands::set_server_url,
             commands::bootstrap,
             commands::list_conversations,
             commands::list_messages,
             commands::sync_conversation,
             commands::send_text,
+            commands::send_attachment,
+            commands::get_attachment,
+            commands::send_forward,
+            commands::send_voice,
+            commands::get_voice,
+            commands::recall_message,
             commands::mark_read,
             commands::confirm_message,
             commands::demo_peer_reply,

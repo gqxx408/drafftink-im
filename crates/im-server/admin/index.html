@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>校本 IM · 服务端控制台</title>
+<style>
+  :root { color-scheme: dark; --bg:#0e1420; --panel:#151d2b; --line:#263349; --text:#e6edf7; --muted:#8fa1bb; --accent:#5b9cff; --ok:#3ddc97; --warn:#ffb454; }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text); font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif; }
+  button,input { font:inherit; }
+  #login { max-width:380px; margin:14vh auto; padding:28px; background:var(--panel); border:1px solid var(--line); border-radius:12px; }
+  h1 { margin:0 0 6px; font-size:20px; }
+  .sub { color:var(--muted); margin-bottom:20px; font-size:12px; }
+  input { width:100%; padding:10px 12px; background:#0b111c; border:1px solid var(--line); border-radius:6px; color:var(--text); }
+  button { padding:8px 14px; background:var(--accent); border:0; border-radius:6px; color:#fff; cursor:pointer; }
+  button.ghost { background:transparent; border:1px solid var(--line); color:var(--muted); }
+  .err { color:var(--warn); min-height:20px; margin-top:10px; font-size:12px; }
+  #app { display:none; max-width:1100px; margin:0 auto; padding:24px; }
+  header { display:flex; align-items:center; gap:12px; margin-bottom:18px; }
+  header .spacer { flex:1; }
+  header .meta { color:var(--muted); font-size:12px; }
+  nav { display:flex; gap:8px; margin-bottom:18px; }
+  nav button.active { background:var(--accent); color:#fff; }
+  .cards { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; margin-bottom:18px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card .label { color:var(--muted); font-size:12px; }
+  .card .value { font-size:26px; font-weight:600; margin-top:4px; }
+  .panel { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+  th { color:var(--muted); font-weight:500; }
+  tbody tr:hover { background:#1b2637; cursor:pointer; }
+  .pill { display:inline-block; padding:2px 8px; border-radius:10px; background:#22304a; color:var(--muted); font-size:11px; }
+  .pill.ok { background:#153b30; color:var(--ok); }
+  .hidden { display:none; }
+</style>
+</head>
+<body>
+<div id="login">
+  <h1>校本 IM · 服务端控制台</h1>
+  <div class="sub">输入服务端 IM_ADMIN_TOKEN 后进入只读监控面板</div>
+  <input id="token" type="password" placeholder="Admin token" autocomplete="current-password">
+  <div class="err" id="loginErr"></div>
+  <button id="loginBtn">进入控制台</button>
+</div>
+
+<div id="app">
+  <header>
+    <h1>服务端控制台</h1>
+    <span class="pill" id="backend"></span>
+    <span class="spacer"></span>
+    <span class="meta" id="clock"></span>
+    <button class="ghost" id="refreshBtn">刷新</button>
+    <button class="ghost" id="logoutBtn">退出</button>
+  </header>
+  <nav>
+    <button data-view="overview" class="active">概览</button>
+    <button data-view="conversations">会话</button>
+    <button data-view="messages">消息</button>
+    <button data-view="routes">在线设备</button>
+  </nav>
+  <section id="view-overview">
+    <div class="cards" id="cards"></div>
+    <div class="panel"><b>说明</b><p class="sub">消息内容在客户端加密，服务端只保存密文；控制台仅展示密文字节数，不展示明文或密钥。</p></div>
+  </section>
+  <section id="view-conversations" class="hidden"><div class="panel"><table><thead><tr><th>会话 ID</th><th>类型</th><th>成员</th><th>最大序号</th><th>最后活动</th></tr></thead><tbody id="convBody"></tbody></table></div></section>
+  <section id="view-messages" class="hidden">
+    <div class="panel" style="margin-bottom:12px"><input id="convFilter" placeholder="输入会话 ID 后回车加载消息"></div>
+    <div class="panel"><table><thead><tr><th>序号</th><th>发送者</th><th>类型</th><th>状态</th><th>密文字节</th><th>时间</th><th>消息 ID</th></tr></thead><tbody id="msgBody"></tbody></table></div>
+  </section>
+  <section id="view-routes" class="hidden"><div class="panel"><table><thead><tr><th>用户</th><th>设备</th><th>节点</th><th>连接</th><th>最近活跃</th></tr></thead><tbody id="routeBody"></tbody></table></div></section>
+</div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+let token = sessionStorage.getItem('im_admin_token') || '';
+let currentView = 'overview';
+let currentConv = '';
+let timer = null;
+
+function esc(v) {
+  return String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+function fmtTime(ms) {
+  if (!ms) return '-';
+  return new Date(Number(ms)).toLocaleString('zh-CN');
+}
+async function api(path) {
+  const res = await fetch(path, { headers: { Authorization: 'Bearer ' + token } });
+  if (res.status === 401) { logout(); throw new Error('token 无效'); }
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+function show(view) {
+  currentView = view;
+  document.querySelectorAll('nav button').forEach(b => b.classList.toggle('active', b.dataset.view === view));
+  ['overview','conversations','messages','routes'].forEach(v => $('view-' + v).classList.toggle('hidden', v !== view));
+  refresh();
+}
+function logout() {
+  token = '';
+  sessionStorage.removeItem('im_admin_token');
+  clearInterval(timer);
+  $('app').style.display = 'none';
+  $('login').style.display = 'block';
+}
+async function refresh() {
+  try {
+    const overview = await api('/api/overview');
+    $('backend').textContent = overview.backend;
+    $('cards').innerHTML = [
+      ['在线设备', overview.online_devices], ['用户数', overview.users],
+      ['会话数', overview.conversations], ['消息数', overview.messages],
+      ['运行时长', Math.floor(overview.uptime_secs / 60) + ' 分钟'],
+      ['节点 ID', overview.node_id.slice(0, 8)]
+    ].map(([label, value]) => `<div class="card"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`).join('');
+    if (currentView === 'conversations') {
+      const list = await api('/api/conversations');
+      $('convBody').innerHTML = list.map(c => `<tr data-conv="${esc(c.convId)}"><td>${esc(c.convId)}</td><td>${esc(c.kind)}</td><td>${esc(c.members)}</td><td>${esc(c.maxSeq)}</td><td>${esc(fmtTime(c.lastMsgAt))}</td></tr>`).join('');
+      $('convBody').querySelectorAll('tr').forEach(tr => tr.onclick = () => { currentConv = tr.dataset.conv; $('convFilter').value = currentConv; show('messages'); });
+    }
+    if (currentView === 'messages' && currentConv) {
+      const list = await api('/api/messages?conv_id=' + encodeURIComponent(currentConv) + '&limit=100');
+      $('msgBody').innerHTML = list.map(m => `<tr><td>${esc(m.seq)}</td><td>${esc(m.senderId)}</td><td>${esc(m.msgType)}</td><td><span class="pill ${m.status === 'sent' ? 'ok' : ''}">${esc(m.status)}</span></td><td>${esc(m.contentBytes)}</td><td>${esc(fmtTime(m.sendAt))}</td><td>${esc(m.msgId)}</td></tr>`).join('');
+    }
+    if (currentView === 'routes') {
+      const list = await api('/api/routes');
+      $('routeBody').innerHTML = list.map(r => `<tr><td>${esc(r.userId)}</td><td>${esc(r.deviceId)}</td><td>${esc(r.nodeId.slice(0,8))}</td><td>${esc(r.connId.slice(0,8))}</td><td>${esc(fmtTime(r.lastSeen))}</td></tr>`).join('');
+    }
+    $('clock').textContent = new Date().toLocaleTimeString('zh-CN');
+  } catch (err) {
+    if (token) console.error(err);
+  }
+}
+$('loginBtn').onclick = async () => {
+  $('loginErr').textContent = '';
+  token = $('token').value.trim();
+  if (!token) { $('loginErr').textContent = '请输入 token'; return; }
+  try {
+    await api('/api/overview');
+    sessionStorage.setItem('im_admin_token', token);
+    $('login').style.display = 'none';
+    $('app').style.display = 'block';
+    show('overview');
+    clearInterval(timer);
+    timer = setInterval(refresh, 5000);
+  } catch (err) { $('loginErr').textContent = err.message; }
+};
+$('token').onkeydown = (e) => { if (e.key === 'Enter') $('loginBtn').click(); };
+$('logoutBtn').onclick = logout;
+$('refreshBtn').onclick = refresh;
+document.querySelectorAll('nav button').forEach(b => b.onclick = () => show(b.dataset.view));
+$('convFilter').onkeydown = (e) => { if (e.key === 'Enter') { currentConv = $('convFilter').value.trim(); refresh(); } };
+if (token) $('loginBtn').click();
+</script>
+</body>
+</html>

@@ -9,7 +9,9 @@ use std::{
 };
 
 use async_trait::async_trait;
-use im_ports::{ImError, MessageStatus, ReceiptKind};
+use im_ports::{
+    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind,
+};
 use im_protocol::{error_frame, push_message_frame, push_receipt_frame, Cmd, Frame, PbMessage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -29,6 +31,17 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
     async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError>;
     async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError>;
     async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError>;
+
+    /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
+    async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        Ok(Vec::new())
+    }
+    async fn list_messages(&self, _conv_id: &str, _limit: i64) -> Result<Vec<Message>, ImError> {
+        Ok(Vec::new())
+    }
+    async fn list_users(&self) -> Result<Vec<String>, ImError> {
+        Ok(Vec::new())
+    }
 
     /// Redis 路由表：用户 -> 设备 -> 节点/连接。
     async fn register_route(
@@ -108,6 +121,10 @@ impl ServerState {
 
     pub fn in_memory() -> Self {
         Self::new(Arc::new(InMemoryStore::default()))
+    }
+
+    pub fn store(&self) -> &Arc<dyn ServerStore> {
+        &self.store
     }
 
     pub fn registry(&self) -> &Arc<ConnectionRegistry> {
@@ -301,6 +318,7 @@ impl ServerStore for InMemoryStore {
             content: frame.payload,
             status: MessageStatus::Sent.as_i64() as i32,
             timestamp: at,
+            reply_to_msg_id: frame.reply_to_msg_id.clone(),
         };
 
         inner
@@ -430,6 +448,77 @@ impl ServerStore for InMemoryStore {
         // 单节点无需订阅；挂起直到运行时取消任务。
         std::future::pending::<()>().await;
         Ok(())
+    }
+
+    async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut list: Vec<Conversation> = inner
+            .messages
+            .iter()
+            .map(|(conv_id, messages)| {
+                let max_seq = inner.seq.get(conv_id).copied().unwrap_or(0);
+                let last_msg_at = messages.last().map(|m| m.timestamp).unwrap_or(0);
+                Conversation {
+                    conv_id: conv_id.clone(),
+                    conv_key: conv_id.clone(),
+                    kind: if conv_id.starts_with("g_") {
+                        ConversationKind::Group
+                    } else {
+                        ConversationKind::Single
+                    },
+                    title: conv_id.clone(),
+                    max_seq,
+                    last_msg_at,
+                    join_seq: 0,
+                    unread: 0,
+                }
+            })
+            .collect();
+        list.sort_by_key(|conv| std::cmp::Reverse(conv.last_msg_at));
+        Ok(list)
+    }
+
+    async fn list_messages(&self, conv_id: &str, limit: i64) -> Result<Vec<Message>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let take = limit.max(0) as usize;
+        Ok(inner
+            .messages
+            .get(conv_id)
+            .map(|messages| {
+                messages
+                    .iter()
+                    .rev()
+                    .take(take)
+                    .rev()
+                    .map(|m| Message {
+                        msg_id: m.msg_id.clone(),
+                        conv_id: m.conv_id.clone(),
+                        seq: m.seq,
+                        sender_id: m.sender_id.clone(),
+                        client_msg_id: m.client_msg_id.clone(),
+                        msg_type: m.msg_type,
+                        content: m.content.clone(),
+                        status: MessageStatus::from_i64(m.status as i64)
+                            .unwrap_or(MessageStatus::Sent),
+                        send_at: m.timestamp,
+                        reply_to: (!m.reply_to_msg_id.is_empty())
+                            .then(|| m.reply_to_msg_id.clone()),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn list_users(&self) -> Result<Vec<String>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut users = std::collections::BTreeSet::new();
+        for members in inner.members.values() {
+            users.extend(members.iter().cloned());
+        }
+        for routes in inner.routes.values() {
+            users.extend(routes.keys().cloned());
+        }
+        Ok(users.into_iter().collect())
     }
 }
 

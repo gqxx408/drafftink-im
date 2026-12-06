@@ -44,6 +44,7 @@ impl SqliteMessageStore {
               content       BLOB NOT NULL,
               status        INTEGER NOT NULL DEFAULT 0,
               send_at       INTEGER NOT NULL,
+              reply_to      TEXT,
               UNIQUE (sender_id, client_msg_id)
             );
             -- pending 消息 seq=0 不参与唯一约束；权威序号才有 (conv_id, seq) 唯一性。
@@ -71,6 +72,23 @@ impl SqliteMessageStore {
             ",
         )
         .map_err(map_storage)?;
+
+        // 兼容已有本地库：旧 messages 表没有 reply_to 列时补上。
+        let has_reply_to = {
+            let mut stmt = conn.prepare("PRAGMA table_info(messages)").map_err(map_storage)?;
+            let columns = stmt
+                .query_map([], |row| row.get::<_, String>(1))
+                .map_err(map_storage)?;
+            columns
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .map_err(map_storage)?
+                .iter()
+                .any(|name| name == "reply_to")
+        };
+        if !has_reply_to {
+            conn.execute_batch("ALTER TABLE messages ADD COLUMN reply_to TEXT;")
+                .map_err(map_storage)?;
+        }
 
         Ok(Self {
             conn: Mutex::new(conn),
@@ -115,6 +133,7 @@ fn message_from_row(row: &Row<'_>) -> rusqlite::Result<Message> {
         content: row.get("content")?,
         status: MessageStatus::from_i64(status).unwrap_or(MessageStatus::Sending),
         send_at: row.get("send_at")?,
+        reply_to: row.get("reply_to")?,
     })
 }
 
@@ -135,7 +154,7 @@ fn query_message(
 ) -> rusqlite::Result<Option<Message>> {
     tx.query_row(
         "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                content, status, send_at
+                content, status, send_at, reply_to
            FROM messages WHERE msg_id = ?1",
         params![msg_id],
         message_from_row,
@@ -211,8 +230,8 @@ impl MessageStore for SqliteMessageStore {
         conn.execute(
             "INSERT INTO messages
                (msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                content, status, send_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                content, status, send_at, reply_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
              ON CONFLICT DO NOTHING",
             params![
                 msg.msg_id,
@@ -224,6 +243,7 @@ impl MessageStore for SqliteMessageStore {
                 msg.content,
                 msg.status.as_i64(),
                 msg.send_at,
+                msg.reply_to,
             ],
         )
         .map_err(map_storage)?;
@@ -234,7 +254,7 @@ impl MessageStore for SqliteMessageStore {
         let conn = self.conn.lock().map_err(|_| ImError::Storage)?;
         conn.query_row(
             "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                    content, status, send_at
+                    content, status, send_at, reply_to
                FROM messages WHERE msg_id = ?1",
             params![msg_id],
             message_from_row,
@@ -279,7 +299,7 @@ impl MessageStore for SqliteMessageStore {
                 let existing = tx
                     .query_row(
                         "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                                content, status, send_at
+                                content, status, send_at, reply_to
                            FROM messages WHERE conv_id = ?1 AND seq = ?2",
                         params![msg.conv_id, seq],
                         message_from_row,
@@ -300,7 +320,7 @@ impl MessageStore for SqliteMessageStore {
                 let existing = tx
                     .query_row(
                         "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                                content, status, send_at
+                                content, status, send_at, reply_to
                            FROM messages WHERE conv_id = ?1 AND seq = ?2",
                         params![msg.conv_id, seq],
                         message_from_row,
@@ -353,7 +373,7 @@ impl MessageStore for SqliteMessageStore {
         let mut stmt = conn
             .prepare(
                 "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
-                        content, status, send_at
+                        content, status, send_at, reply_to
                    FROM messages
                   WHERE conv_id = ?1 AND (seq > ?2 OR seq = 0)
                   ORDER BY CASE WHEN seq = 0 THEN 1 ELSE 0 END, seq ASC, send_at ASC
@@ -504,6 +524,7 @@ mod tests {
             content: vec![1, 2, 3],
             status: MessageStatus::Sending,
             send_at: 100,
+            reply_to: None,
         }
     }
 

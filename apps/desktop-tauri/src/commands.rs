@@ -1,11 +1,15 @@
 //! Tauri 命令：请求—响应走 invoke，服务端主动下发走 emit。
 //! 这里不写业务逻辑，只做参数校验、调用 im-core、事件分发。
 
+use std::{fs, path::PathBuf};
+
 use im_ports::{
-    Conversation, ErrorPayload, ImError, MessageBatchEvent, MessageView,
+    AttachmentRef, Conversation, ErrorPayload, ForwardPayload, ImError, MessageBatchEvent,
+    MessageView, VoiceRef,
 };
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, State};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, Manager, State};
+use uuid::Uuid;
 
 use crate::state::AppState;
 
@@ -24,6 +28,41 @@ pub struct BootstrapDto {
 
 fn emit_failure() -> ErrorPayload {
     ImError::Transport.payload()
+}
+
+fn server_url_path(app: &AppHandle) -> Result<PathBuf, ErrorPayload> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("server-url.txt"))
+        .map_err(|_| ImError::Storage.into())
+}
+
+/// 返回已配置的服务器地址；None 表示首次启动需要询问用户，Some("") 表示用户选择离线演示。
+#[tauri::command]
+pub fn server_url(app: AppHandle) -> Result<Option<String>, ErrorPayload> {
+    if let Ok(url) = std::env::var("IM_SERVER_URL") {
+        if !url.trim().is_empty() {
+            return Ok(Some(url.trim().to_owned()));
+        }
+    }
+
+    let path = server_url_path(&app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path).map_err(|_| ImError::Storage)?;
+    Ok(Some(content.trim().to_owned()))
+}
+
+/// 保存服务器地址并重启应用，使新的 transport 在 setup 阶段生效。
+#[tauri::command]
+pub fn set_server_url(app: AppHandle, url: String) -> Result<(), ErrorPayload> {
+    let path = server_url_path(&app)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|_| ImError::Storage)?;
+    }
+    fs::write(path, url.trim()).map_err(|_| ImError::Storage)?;
+    app.restart()
 }
 
 #[tauri::command]
@@ -103,9 +142,199 @@ pub fn send_text(
     state: State<'_, AppState>,
     conv_id: String,
     text: String,
+    reply_to: Option<String>,
 ) -> Result<MessageView, ErrorPayload> {
     // im-core 保证返回时已完成落库与 ACK；emit 严格排在 ACK 之后。
-    let view = state.service.send_text(&conv_id, &text)?;
+    let view = state
+        .service
+        .send_reply(&conv_id, &text, reply_to.as_deref())?;
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentInput {
+    pub msg_type: i32,
+    pub name: String,
+    pub mime: String,
+    pub bytes: Vec<u8>,
+    pub reply_to: Option<String>,
+}
+
+#[tauri::command]
+pub fn send_attachment(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    input: AttachmentInput,
+) -> Result<MessageView, ErrorPayload> {
+    if input.bytes.is_empty() || input.bytes.len() > 8 * 1024 * 1024 {
+        return Err(ImError::invalid_argument("attachment").into());
+    }
+
+    // 客户端密钥加密后才上传；对象存储与服务端只看到密文。
+    let cipher_text = state.cipher.encrypt(&input.bytes)?;
+    // key 不含用户文件名，避免路径注入；扩展名对 S3 无语义。
+    let object_key = format!("attachments/{}.bin", Uuid::new_v4());
+    state.object_store.put(&object_key, &cipher_text)?;
+
+    let reference = AttachmentRef {
+        msg_type: input.msg_type,
+        name: input.name.clone(),
+        mime: input.mime.clone(),
+        size: input.bytes.len() as i64,
+        object_key: object_key.clone(),
+    };
+    let view = match state
+        .service
+        .send_attachment_ref(&conv_id, &reference, input.reply_to.as_deref())
+    {
+        Ok(view) => view,
+        Err(err) => {
+            // 消息没写成就清理孤儿对象；清理失败也不覆盖原始错误。
+            let _ = state.object_store.delete(&object_key);
+            return Err(err.into());
+        }
+    };
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+/// 按消息 id 取回附件明文字节；key 来自本地已解密的消息载荷，前端不能指定任意 key。
+#[tauri::command]
+pub fn get_attachment(
+    state: State<'_, AppState>,
+    conv_id: String,
+    msg_id: String,
+) -> Result<Vec<u8>, ErrorPayload> {
+    let view = state
+        .service
+        .list_messages(&conv_id, 200)?
+        .into_iter()
+        .find(|message| message.msg_id == msg_id)
+        .ok_or(ImError::NotFound)?;
+    let attachment = view.attachment.ok_or(ImError::NotFound)?;
+    let object_key = attachment.object_key.ok_or(ImError::NotFound)?;
+    let cipher_text = state.object_store.get(&object_key)?;
+    state.cipher.decrypt(&cipher_text).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn send_forward(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    payload: ForwardPayload,
+    reply_to: Option<String>,
+) -> Result<MessageView, ErrorPayload> {
+    let view = state
+        .service
+        .send_forward(&conv_id, &payload, reply_to.as_deref())?;
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VoiceInput {
+    pub bytes: Vec<u8>,
+    pub duration_ms: i64,
+    pub mime: String,
+    pub reply_to: Option<String>,
+}
+
+#[tauri::command]
+pub fn send_voice(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    input: VoiceInput,
+) -> Result<MessageView, ErrorPayload> {
+    if input.bytes.is_empty() || input.bytes.len() > 8 * 1024 * 1024 {
+        return Err(ImError::invalid_argument("voice").into());
+    }
+    let cipher_text = state.cipher.encrypt(&input.bytes)?;
+    let object_key = format!("voices/{}.bin", Uuid::new_v4());
+    state.object_store.put(&object_key, &cipher_text)?;
+
+    let reference = VoiceRef {
+        duration_ms: input.duration_ms,
+        mime: input.mime.clone(),
+        size: input.bytes.len() as i64,
+        object_key: object_key.clone(),
+    };
+    let view = match state
+        .service
+        .send_voice_ref(&conv_id, &reference, input.reply_to.as_deref())
+    {
+        Ok(view) => view,
+        Err(err) => {
+            let _ = state.object_store.delete(&object_key);
+            return Err(err.into());
+        }
+    };
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+#[tauri::command]
+pub fn get_voice(
+    state: State<'_, AppState>,
+    conv_id: String,
+    msg_id: String,
+) -> Result<Vec<u8>, ErrorPayload> {
+    let view = state
+        .service
+        .list_messages(&conv_id, 200)?
+        .into_iter()
+        .find(|message| message.msg_id == msg_id)
+        .ok_or(ImError::NotFound)?;
+    let voice = view.voice.ok_or(ImError::NotFound)?;
+    let cipher_text = state.object_store.get(&voice.object_key)?;
+    state.cipher.decrypt(&cipher_text).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn recall_message(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    msg_id: String,
+) -> Result<MessageView, ErrorPayload> {
+    let view = state.service.recall_message(&conv_id, &msg_id)?;
     app.emit(
         EVENT_MESSAGE,
         MessageBatchEvent {
