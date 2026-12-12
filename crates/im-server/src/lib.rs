@@ -2,11 +2,7 @@
 //!
 //! 帧协议与客户端完全解耦；内存后端仅用于测试与离线演示。
 
-use std::{
-    env, fs::File, io::BufReader,
-    sync::Arc,
-    time::Duration,
-};
+use std::{env, fs::File, io::BufReader, sync::Arc, time::Duration};
 
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{ImError, MessageStatus};
@@ -75,9 +71,7 @@ fn tls_self_signed() -> Result<ServerConfig, ImError> {
     let certified =
         generate_simple_self_signed(vec!["localhost".to_owned()]).map_err(|_| ImError::Crypto)?;
     let cert = CertificateDer::from(certified.cert.der().to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-        certified.key_pair.serialize_der(),
-    ));
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
     ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
@@ -112,7 +106,10 @@ async fn handle_connection(
     acceptor: TlsAcceptor,
     state: ServerState,
 ) -> Result<(), ImError> {
-    let tls = acceptor.accept(stream).await.map_err(|_| ImError::Transport)?;
+    let tls = acceptor
+        .accept(stream)
+        .await
+        .map_err(|_| ImError::Transport)?;
     let websocket = accept_async(tls).await.map_err(|_| ImError::Transport)?;
     let (mut sink, mut incoming) = websocket.split();
     let (conn_id, mut push_rx) = state.registry().register();

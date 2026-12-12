@@ -8,8 +8,9 @@ use chrono::Utc;
 use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
     AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
-    ForwardPayload, ForwardView, ImError, Message, MessageStatus, MessageStore, MessageView,
-    Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef,
+    FileCardPayload, ForwardPayload, ForwardView, ImError, Message, MessageStatus, MessageStore,
+    MessageView, Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef,
+    MSG_TYPE_FILE_CARD,
 };
 use uuid::Uuid;
 
@@ -166,6 +167,23 @@ where
         self.send_encrypted(conv_id, attachment.msg_type, json, reply_to)
     }
 
+    /// 文件卡（msgType=8）：载荷只含网盘 FileRef 与能力卡券 ID，不含文件字节。
+    pub fn send_file_card(
+        &self,
+        conv_id: &str,
+        card: &FileCardPayload,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if card.title.trim().is_empty()
+            || card.capability_jti.is_empty()
+            || !card.file.is_well_formed()
+        {
+            return Err(ImError::invalid_argument("fileCard"));
+        }
+        let json = serde_json::to_vec(card).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, MSG_TYPE_FILE_CARD, json, reply_to)
+    }
+
     /// 转发消息：单条 msgType=4，合并转发 msgType=5；载荷只含展示快照。
     pub fn send_forward(
         &self,
@@ -288,8 +306,7 @@ where
 
         for msg in &incoming {
             self.store.insert_message(msg)?;
-            self.store
-                .advance_max_seq(conv_id, msg.seq, msg.send_at)?;
+            self.store.advance_max_seq(conv_id, msg.seq, msg.send_at)?;
             self.store.add_receipt(&Receipt {
                 msg_id: msg.msg_id.clone(),
                 conv_id: conv_id.to_owned(),
@@ -352,10 +369,7 @@ where
     }
 
     pub fn confirm_message(&self, conv_id: &str, msg_id: &str) -> Result<(), ImError> {
-        let msg = self
-            .store
-            .get_message(msg_id)?
-            .ok_or(ImError::NotFound)?;
+        let msg = self.store.get_message(msg_id)?.ok_or(ImError::NotFound)?;
         if msg.conv_id != conv_id || msg.seq <= 0 {
             return Err(ImError::invalid_argument("message"));
         }
@@ -369,13 +383,8 @@ where
                 at: now,
             })?;
         }
-        self.transport.send_receipt(
-            conv_id,
-            msg_id,
-            &self.me,
-            ReceiptKind::Confirmed,
-            msg.seq,
-        )
+        self.transport
+            .send_receipt(conv_id, msg_id, &self.me, ReceiptKind::Confirmed, msg.seq)
     }
 
     /// 应用服务端推送来的远端回执；补齐弱回执后返回更新后的消息视图。
@@ -387,10 +396,7 @@ where
         kind: ReceiptKind,
         at: i64,
     ) -> Result<MessageView, ImError> {
-        let msg = self
-            .store
-            .get_message(msg_id)?
-            .ok_or(ImError::NotFound)?;
+        let msg = self.store.get_message(msg_id)?.ok_or(ImError::NotFound)?;
         if msg.conv_id != conv_id {
             return Err(ImError::invalid_argument("message"));
         }
@@ -418,11 +424,15 @@ where
 
     fn to_view(&self, msg: &Message) -> Result<MessageView, ImError> {
         let plain = self.cipher.decrypt(&msg.content)?;
-        let (content_text, attachment, forward, voice) = match msg.msg_type {
+        let (content_text, attachment, forward, voice, file_card) = match msg.msg_type {
             2 | 3 => {
-                let payload: AttachmentPayload =
-                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("attachment"))?;
-                let label = if msg.msg_type == 2 { "[图片]" } else { "[文件]" };
+                let payload: AttachmentPayload = serde_json::from_slice(&plain)
+                    .map_err(|_| ImError::invalid_argument("attachment"))?;
+                let label = if msg.msg_type == 2 {
+                    "[图片]"
+                } else {
+                    "[文件]"
+                };
                 (
                     format!("{} {}", label, payload.name),
                     Some(AttachmentView {
@@ -434,11 +444,23 @@ where
                     }),
                     None,
                     None,
+                    None,
+                )
+            }
+            MSG_TYPE_FILE_CARD => {
+                let payload: FileCardPayload = serde_json::from_slice(&plain)
+                    .map_err(|_| ImError::invalid_argument("fileCard"))?;
+                (
+                    format!("[文件] {}", payload.title),
+                    None,
+                    None,
+                    None,
+                    Some(payload),
                 )
             }
             4 | 5 => {
-                let payload: ForwardPayload =
-                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("forward"))?;
+                let payload: ForwardPayload = serde_json::from_slice(&plain)
+                    .map_err(|_| ImError::invalid_argument("forward"))?;
                 let count = payload.items.len();
                 let text = format!("[{}]（{} 条）", payload.title, count);
                 (
@@ -449,21 +471,29 @@ where
                         items: payload.items,
                     }),
                     None,
+                    None,
                 )
             }
             6 => {
-                let payload: VoicePayload =
-                    serde_json::from_slice(&plain).map_err(|_| ImError::invalid_argument("voice"))?;
+                let payload: VoicePayload = serde_json::from_slice(&plain)
+                    .map_err(|_| ImError::invalid_argument("voice"))?;
                 let seconds = payload.duration_ms / 1000;
                 (
                     format!("[语音] {} 秒", seconds),
                     None,
                     None,
                     Some(payload),
+                    None,
                 )
             }
-            7 => ("[消息已撤回]".to_owned(), None, None, None),
-            _ => (String::from_utf8_lossy(&plain).into_owned(), None, None, None),
+            7 => ("[消息已撤回]".to_owned(), None, None, None, None),
+            _ => (
+                String::from_utf8_lossy(&plain).into_owned(),
+                None,
+                None,
+                None,
+                None,
+            ),
         };
         let receipts = self
             .store
@@ -486,6 +516,7 @@ where
             attachment,
             forward,
             voice,
+            file_card,
             receipts,
         })
     }
@@ -499,11 +530,7 @@ mod tests {
     use im_storage_sqlite::SqliteMessageStore;
     use im_transport::LoopbackTransport;
 
-    type TestService = ImService<
-        SqliteMessageStore,
-        LoopbackTransport,
-        Aes256GcmCipher,
-    >;
+    type TestService = ImService<SqliteMessageStore, LoopbackTransport, Aes256GcmCipher>;
 
     fn service() -> (TestService, Arc<LoopbackTransport>) {
         let cipher = Arc::new(Aes256GcmCipher::new(Aes256GcmCipher::generate_key()));
@@ -529,6 +556,37 @@ mod tests {
         let persisted = svc.list_messages(&conv.conv_id, 10).unwrap();
         assert_eq!(persisted.len(), 1);
         assert_eq!(persisted[0].msg_id, view.msg_id);
+    }
+
+    #[test]
+    fn file_card_round_trip_carries_reference_not_bytes() {
+        use im_ports::{CrossProductFileRef, MSG_TYPE_FILE_CARD};
+
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_9", "学生 9")
+            .unwrap();
+        let card = FileCardPayload {
+            title: "期末试卷".into(),
+            file: CrossProductFileRef {
+                file_id: "file-1".into(),
+                object_key: "d/school-1/ab/cd/abcdef".into(),
+                content_hash: "a".repeat(64),
+                size_bytes: 1024,
+                mime: "application/pdf".into(),
+                version_id: None,
+                capability_jti: None,
+            },
+            capability_jti: "jti-1".into(),
+        };
+
+        let view = svc.send_file_card(&conv.conv_id, &card, None).unwrap();
+        assert_eq!(view.msg_type, MSG_TYPE_FILE_CARD);
+        assert_eq!(view.content_text, "[文件] 期末试卷");
+        let saved = svc.list_messages(&conv.conv_id, 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].msg_type, MSG_TYPE_FILE_CARD);
+        assert_eq!(view.file_card.unwrap().file.file_id, "file-1");
     }
 
     #[test]
@@ -574,10 +632,7 @@ mod tests {
             .receipts
             .iter()
             .any(|r| r.kind == ReceiptKind::Read));
-        assert_eq!(
-            svc.list_conversations().unwrap()[0].unread,
-            0
-        );
+        assert_eq!(svc.list_conversations().unwrap()[0].unread, 0);
 
         svc.confirm_message(&conv.conv_id, &msg_id).unwrap();
         let after_confirm = svc.list_messages(&conv.conv_id, 10).unwrap();
@@ -594,7 +649,13 @@ mod tests {
             .ensure_single_conversation("student_9", "学生 9")
             .unwrap();
         let view = svc.send_text(&conv.conv_id, "通知").unwrap();
-        assert!(view.receipts.is_empty() || view.receipts.iter().all(|r| r.kind != ReceiptKind::Confirmed));
+        assert!(
+            view.receipts.is_empty()
+                || view
+                    .receipts
+                    .iter()
+                    .all(|r| r.kind != ReceiptKind::Confirmed)
+        );
 
         let updated = svc
             .apply_receipt(
@@ -677,7 +738,10 @@ mod tests {
 
         assert_eq!(view.content_text, "[图片] 课堂.png");
         let attachment = view.attachment.as_ref().unwrap();
-        assert_eq!(attachment.object_key.as_deref(), Some("attachments/test.bin"));
+        assert_eq!(
+            attachment.object_key.as_deref(),
+            Some("attachments/test.bin")
+        );
         assert_eq!(attachment.data_url, None);
         assert_eq!(attachment.size, 2048);
     }

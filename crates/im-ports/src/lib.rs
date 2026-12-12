@@ -7,13 +7,54 @@
 
 use std::sync::Arc;
 
+use drafftink_contracts::FileRef;
 use serde::{Deserialize, Serialize};
+
+pub use drafftink_contracts::FileRef as CrossProductFileRef;
 
 pub type UserId = String;
 pub type ConvId = String;
 pub type MsgId = String;
 pub type ClientMsgId = String;
 pub type Seq = i64;
+
+/// msg_type=1 文本，2 图片，3 文件，4/5 转发，6 语音，7 撤回；
+/// 8 留给跨产品文件卡（校本网盘 FileRef + 能力卡券）。
+pub const MSG_TYPE_FILE_CARD: i32 = 8;
+
+/// 文件卡载荷：只含网盘引用与能力卡券 ID，不含文件字节或密钥。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct FileCardPayload {
+    pub title: String,
+    pub file: FileRef,
+    pub capability_jti: String,
+}
+
+/// 解密后交给前端的文件卡视图。
+pub type FileCardView = FileCardPayload;
+
+/// 前端点击卡片使用的深链。file_id 与 jti 都是不透明 ID，不含文件名。
+pub fn file_card_deep_link(file_id: &str, capability_jti: &str) -> String {
+    format!(
+        "drafftink://drive/open?file={}&cap={}",
+        urlencode(file_id),
+        urlencode(capability_jti)
+    )
+}
+
+fn urlencode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -260,6 +301,9 @@ pub struct MessageView {
     pub attachment: Option<AttachmentView>,
     pub forward: Option<ForwardView>,
     pub voice: Option<VoiceView>,
+    /// msg_type=8 的文件卡视图；其余消息为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_card: Option<FileCardView>,
     pub receipts: Vec<Receipt>,
 }
 
@@ -284,7 +328,9 @@ pub struct MessageBatchEvent {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum OutboundFrame {
-    Message { msg: Message },
+    Message {
+        msg: Message,
+    },
     Receipt {
         conv_id: ConvId,
         msg_id: MsgId,
@@ -440,6 +486,35 @@ mod tests {
         assert_eq!(payload.code, "E_IM_CRYPTO");
         assert!(!payload.message.contains('k'));
         assert!(!payload.message.contains("secret"));
+    }
+
+    #[test]
+    fn file_card_deep_link_encodes_ids_and_never_carries_secrets() {
+        let link = file_card_deep_link("file 1", "jti/1");
+        assert_eq!(link, "drafftink://drive/open?file=file%201&cap=jti%2F1");
+        assert!(!link.contains("secret"));
+        assert!(!link.contains("password"));
+    }
+
+    #[test]
+    fn file_card_payload_wire_shape() {
+        let payload = FileCardPayload {
+            title: "期末试卷".into(),
+            file: FileRef {
+                file_id: "file-1".into(),
+                object_key: "d/school-1/ab/cd/abcdef".into(),
+                content_hash: "a".repeat(64),
+                size_bytes: 1024,
+                mime: "application/pdf".into(),
+                version_id: None,
+                capability_jti: None,
+            },
+            capability_jti: "jti-1".into(),
+        };
+        let json = serde_json::to_string(&payload).unwrap();
+        assert!(json.contains("\"capabilityJti\""));
+        let back: FileCardPayload = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, payload);
     }
 
     #[test]

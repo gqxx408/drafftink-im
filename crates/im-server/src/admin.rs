@@ -90,25 +90,43 @@ async fn require_auth(State(admin): State<AdminState>, req: Request, next: Next)
 }
 
 fn api_error(_: ImError) -> (StatusCode, String) {
-    (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_owned())
+    (
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "internal error".to_owned(),
+    )
 }
 
 async fn index() -> Html<&'static str> {
     Html(INDEX_HTML)
 }
 
-async fn overview(
-    State(admin): State<AdminState>,
-) -> Result<Json<Overview>, (StatusCode, String)> {
-    let conversations = admin.state.store().list_conversations().await.map_err(api_error)?;
+async fn overview(State(admin): State<AdminState>) -> Result<Json<Overview>, (StatusCode, String)> {
+    let conversations = admin
+        .state
+        .store()
+        .list_conversations()
+        .await
+        .map_err(api_error)?;
     let users = admin.state.store().list_users().await.map_err(api_error)?;
     let mut messages = 0usize;
     let mut online_devices = 0usize;
     for conv in &conversations {
-        messages += admin.state.store().list_messages(&conv.conv_id, 1000).await.map_err(api_error)?.len();
+        messages += admin
+            .state
+            .store()
+            .list_messages(&conv.conv_id, 1000)
+            .await
+            .map_err(api_error)?
+            .len();
     }
     for user in &users {
-        online_devices += admin.state.store().route_targets(user).await.map_err(api_error)?.len();
+        online_devices += admin
+            .state
+            .store()
+            .route_targets(user)
+            .await
+            .map_err(api_error)?
+            .len();
     }
     Ok(Json(Overview {
         backend: admin.backend.to_string(),
@@ -124,14 +142,20 @@ async fn overview(
 async fn conversations(
     State(admin): State<AdminState>,
 ) -> Result<Json<Vec<ConversationView>>, (StatusCode, String)> {
-    let conversations = admin.state.store().list_conversations().await.map_err(api_error)?;
+    let conversations = admin
+        .state
+        .store()
+        .list_conversations()
+        .await
+        .map_err(api_error)?;
     let mut result = Vec::with_capacity(conversations.len());
     for conv in conversations {
         let members = admin
             .state
             .store()
             .conversation_members(&conv.conv_id)
-            .await.map_err(api_error)?
+            .await
+            .map_err(api_error)?
             .len();
         result.push(ConversationView {
             conv_id: conv.conv_id.clone(),
@@ -157,7 +181,8 @@ async fn messages(
         .state
         .store()
         .list_messages(&query.conv_id, limit)
-        .await.map_err(api_error)?;
+        .await
+        .map_err(api_error)?;
     Ok(Json(
         messages
             .into_iter()
@@ -182,7 +207,13 @@ async fn routes(
     let users = admin.state.store().list_users().await.map_err(api_error)?;
     let mut result = Vec::new();
     for user in users {
-        for target in admin.state.store().route_targets(&user).await.map_err(api_error)? {
+        for target in admin
+            .state
+            .store()
+            .route_targets(&user)
+            .await
+            .map_err(api_error)?
+        {
             result.push(RouteView {
                 user_id: target.user_id,
                 device_id: target.device_id,

@@ -272,14 +272,8 @@ mod tests {
 
     #[test]
     fn error_codes_map_back_to_stable_errors() {
-        assert_eq!(
-            im_error_from_code("E_IM_NOT_FOUND"),
-            ImError::NotFound
-        );
+        assert_eq!(im_error_from_code("E_IM_NOT_FOUND"), ImError::NotFound);
         assert_eq!(im_error_from_code("unknown"), ImError::Transport);
-        assert_eq!(
-            frame_cmd(&error_frame("E_IM_CONFLICT")),
-            Cmd::Error
-        );
+        assert_eq!(frame_cmd(&error_frame("E_IM_CONFLICT")), Cmd::Error);
     }
 }

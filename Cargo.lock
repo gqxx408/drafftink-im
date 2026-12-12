@@ -955,6 +955,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "drafftink-contracts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "once_cell",
+ "regex",
+ "serde",
+ "thiserror 1.0.69",
+]
+
+[[package]]
 name = "dtoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1951,7 +1962,10 @@ dependencies = [
 name = "im-ports"
 version = "0.1.0"
 dependencies = [
+ "chrono",
+ "drafftink-contracts",
  "serde",
+ "serde_json",
  "thiserror 1.0.69",
 ]
 

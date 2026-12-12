@@ -62,7 +62,7 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: clippy
+          components: clippy, rustfmt
 
       - name: Cache Rust
         uses: Swatinem/rust-cache@v2
@@ -77,6 +77,12 @@ jobs:
       - name: Install web dependencies
         run: npm ci --prefix web
 
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      # npm run verify 串联 web typecheck / web build /
+      # cargo clippy --workspace --all-targets --release -- -D warnings /
+      # cargo test --workspace --release / cargo build --release。
       - name: Verify (release)
         run: npm run verify
 

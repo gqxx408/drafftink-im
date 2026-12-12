@@ -1,0 +1,185 @@
+# DrafftInk IM（校本即时通信）
+
+## 项目定位
+
+DrafftInk IM 是 drafftink 产品线中的校内即时通信组件：Rust 编写核心与服务端，Tauri 2 + Vue 3 构建桌面端。它不是 REST 聊天 Demo，而是基于 **WSS + Protobuf 二进制长连接** 的消息系统，配合字段级加密、会话级序号与位点同步，做到消息不丢、不重、有序。
+
+- **传输**：WSS 长连接，Protobuf 帧（`im-protocol`），应用层 30 秒 Ping/Pong、60 秒无心跳判失效。
+- **加密**：消息体在客户端用 AES-256-GCM 加密，服务端只持久化与转发密文，不解密、不记录明文。
+- **存储**：服务端 PostgreSQL 权威存储 + Redis 在线路由与跨节点发布订阅；桌面端本地 SQLite 缓存与同步位点；附件密文放 S3/MinIO，消息只存对象 key。
+- **管理台**：axum 内嵌的**只读**网页控制台，默认不启用，需 `IM_ADMIN_ADDR` 与 `IM_ADMIN_TOKEN` 同时设置。
+
+## 架构分层与仓库结构
+
+workspace 共 10 个 crate，`default-members = ["apps/desktop-tauri"]`。分层红线见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
+| 层 | crate | 职责 |
+| --- | --- | --- |
+| 契约 | `crates/im-ports` | 零 I/O 的 DTO、trait（`MessageStore` / `Transport` / `Cipher` / `ObjectStore`）与稳定错误码 |
+| 协议 | `crates/im-protocol` | Protobuf `Frame` / `PbMessage` 编解码、`Cmd` 枚举、错误码回映 |
+| 领域 | `crates/im-domain` | 纯业务规则与状态机，只依赖 ports |
+| 编排 | `crates/im-core` | `ImService`：发送、同步、回执、撤回等业务编排 |
+| 适配器 | `crates/im-storage-sqlite` | 本地 SQLite 消息存储 |
+| 适配器 | `crates/im-storage-object` | S3/MinIO 对象存储（手写 SigV4，path-style） |
+| 适配器 | `crates/im-crypto` | `Aes256GcmCipher` 字段级加解密 |
+| 适配器 | `crates/im-transport` | `LoopbackTransport`（离线演示）与 `WsTransport`（WSS） |
+| 服务 | `crates/im-server` | WSS 服务、PG/Redis 存储、内嵌只读管理台 |
+| 组装 | `apps/desktop-tauri` | Tauri 命令、依赖注入、事件分发；唯一知道具体 adapter 的层 |
+
+### 主链路协议
+
+发送链路铁律：**先落库 → ACK → 再推送**。推送异步排在 ACK 之后；推送失败不影响消息本身，下次按位点拉取自然会拿到。
+
+1. 客户端本地生成 `client_msg_id`，pending 落 SQLite（`seq = 0`），密文载荷入 `Frame.payload`。
+2. `SendMessage(1)` 发到服务端；服务端 `(sender_id, client_msg_id)` 幂等写入，分配会话级权威 `seq`。
+3. `MessageAck(2)` 返回 `msg_id / seq / at`；客户端 `ack_message` 提升为权威序号。
+4. 服务端按 Redis 中的位置路由，向该用户各设备 `PushMessage(12)`；非最活跃端带 `silent = true` 抑制提醒。
+5. 接收端拉取用 `Pull(3)` / `PullResult(4)`；回执用 `Receipt(5)` / `ReceiptAck(6)`，多端通过 `PushReceipt(13)` 扇出。
+
+`Cmd` 枚举取值：`Unspecified=0`、`SendMessage=1`、`MessageAck=2`、`Pull=3`、`PullResult=4`、`Receipt=5`、`ReceiptAck=6`、`Ping=7`、`Pong=8`、`Error=9`、`Join=10`、`JoinAck=11`、`PushMessage=12`、`PushReceipt=13`。`Join` 用于上报会话成员身份，服务端据此扇出。
+
+消息类型 `msg_type`：`1` 文本、`2` 图片、`3` 文件、`4/5` 转发、`6` 语音、`7` 撤回、`8` 跨产品文件卡（网盘 `FileRef` + 能力卡券 ID，只存引用，不含文件字节或密钥）。
+
+## 快速开始
+
+### 前置依赖
+
+- Rust stable（含 `clippy`、`rustfmt`）、Node.js 22、Docker + Docker Compose。
+
+### 1. 启动依赖服务与服务端
+
+```bash
+npm run deps:up            # postgres 16 + redis 7 + minio，docker compose up -d
+export DATABASE_URL=postgres://im:im_dev_password@127.0.0.1:5432/im
+export REDIS_URL=redis://127.0.0.1:6379
+npm run server:start       # 等价于 cargo run --release -p im-server
+```
+
+`DATABASE_URL` 与 `REDIS_URL` **必须同时设置**：两者都有走 PostgreSQL + Redis 后端；两者都没有走进程内后端（仅演示）；只设一个会直接报错退出。服务端默认监听 `127.0.0.1:9443`，用 `IM_SERVER_ADDR` 覆盖。
+
+不传变量时服务端使用仅含 `localhost` 的临时自签证书。生产用 `IM_TLS_CERT_PEM` 与 `IM_TLS_KEY_PEM` 指向 PEM 文件（两者需同时设置），容器内可挂载 `./deploy/tls` 到 `/etc/im/tls:ro`。
+
+需要只读管理台时再设置：
+
+```bash
+export IM_ADMIN_ADDR=127.0.0.1:9444
+export IM_ADMIN_TOKEN='换成强随机令牌'
+# 浏览器访问 http://127.0.0.1:9444，请求头 Authorization: Bearer <token>
+```
+
+`IM_ADMIN_ADDR` 为空则不启用；地址非空但 token 为空则拒绝启用并在 stderr 给出提示。
+
+### 2. 启动桌面端
+
+```bash
+npm run tauri:dev:server   # 自动设置 IM_SERVER_URL=wss://127.0.0.1:9443、IM_USER_ID=teacher_1
+# 或手动：
+export IM_SERVER_URL=wss://127.0.0.1:9443
+npm run tauri:dev
+```
+
+桌面端服务器地址优先级：**环境变量 `IM_SERVER_URL` > 应用数据目录中的 `server-url.txt`（由 `set_server_url` 命令写入）> 离线 loopback 演示模式**。离线模式下可点击界面的“模拟家长回复”，连上服务端后该入口自动隐藏。
+
+如需附件上传到 MinIO，桌面端另设 `IM_OBJECT_*` 变量（见下表）；不设则用进程内对象存储。
+
+### 3. 容器方式（可选）
+
+```bash
+docker compose up -d --build im-server
+# WSS: wss://127.0.0.1:9443 ；管理台: http://127.0.0.1:9444
+```
+
+Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root 用户 `im` 运行，暴露 `9443`（WSS）与 `9444`（管理台）。
+
+## 环境变量
+
+| 变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `IM_SERVER_ADDR` | `127.0.0.1:9443` | WSS 监听地址 |
+| `DATABASE_URL` | 空 | PostgreSQL 连接串；与 `REDIS_URL` 成对出现才启用持久化后端 |
+| `REDIS_URL` | 空 | Redis 连接串；与 `DATABASE_URL` 成对出现 |
+| `IM_TLS_CERT_PEM` / `IM_TLS_KEY_PEM` | 空 | TLS 证书与私钥文件路径；都为空用 localhost 自签，只设一个报错 |
+| `IM_ADMIN_ADDR` | 空 | 只读管理台监听地址；为空不启用 |
+| `IM_ADMIN_TOKEN` | 空 | 管理台 Bearer token；为空时即使设了地址也不启用 |
+| `IM_SERVER_URL` | 空 | 桌面端 WSS 地址；优先级高于本地配置文件 |
+| `IM_USER_ID` | `teacher_1` | 桌面端登录用户 ID |
+| `IM_DEVICE_ID` | `desktop-<pid>` | 桌面端设备 ID，用于多端路由 |
+| `IM_OBJECT_ENDPOINT` | 空 | S3/MinIO 端点；设置后桌面端启用对象存储 |
+| `IM_OBJECT_BUCKET` | 空 | 对象存储桶名 |
+| `IM_OBJECT_ACCESS_KEY` / `IM_OBJECT_SECRET_KEY` | 空 | 对象存储凭据（桌面端持有） |
+| `IM_OBJECT_REGION` | `us-east-1` | 对象存储区域 |
+| `IM_TEST_DATABASE_URL` / `IM_TEST_REDIS_URL` | 空 | 设置后运行 PG/Redis 实连集成测试，否则跳过 |
+| `IM_SMOKE_SERVER_URL` | 空 | 设置后对运行中服务端跑容器冒烟测试，否则跳过 |
+| `IM_PORT` / `IM_ADMIN_PORT` | `9443` / `9444` | compose 宿主机映射端口 |
+| `PG_PORT` / `REDIS_PORT` / `MINIO_PORT` | `5432` / `6379` / `9000` | compose 宿主机映射端口 |
+
+错误码稳定：`E_IM_INVALID_ARGUMENT`、`E_IM_NOT_FOUND`、`E_IM_CONFLICT`、`E_IM_STORAGE`、`E_IM_CRYPTO`、`E_IM_TRANSPORT`、`E_IM_UNAUTHORIZED`。前端按 `code` 分支，不解析 `message` 文案。
+
+## API 概览
+
+### WSS 命令（`im-protocol`）
+
+见上文 `Cmd` 枚举与发送链路。帧字段：`cmd / seq / msg_id / client_msg_id / conv_id / sender_id / timestamp / payload / error_code / messages / msg_type / receipt_kind / limit / device_id / target_conn_id / silent / reply_to_msg_id`。`payload` 在客户端已是密文，服务端不解密。
+
+### Tauri 命令（17 个，`apps/desktop-tauri`）
+
+| 类别 | 命令 |
+| --- | --- |
+| 配置 | `server_url`、`set_server_url` |
+| 会话与同步 | `bootstrap`、`list_conversations`、`list_messages`、`sync_conversation` |
+| 发送 | `send_text`、`send_attachment`、`send_forward`、`send_file_card`、`send_voice` |
+| 读取 | `get_attachment`、`get_voice` |
+| 状态与回执 | `recall_message`、`mark_read`、`confirm_message` |
+| 演示 | `demo_peer_reply` |
+
+请求—响应走 `invoke`，服务端主动下发走 `emit`：`im://message`（消息批次，含 `silent` 标志）、`im://conversations`（会话列表变化）。前端只监听事件，不自行发起网络请求。
+
+### 内嵌管理台路由（axum，只读）
+
+全部需要 `Authorization: Bearer <IM_ADMIN_TOKEN>`。
+
+| 路由 | 说明 |
+| --- | --- |
+| `GET /` | 单页控制台 |
+| `GET /api/overview` | 后端类型、节点、运行时间、会话/消息/用户/在线设备数 |
+| `GET /api/conversations` | 会话列表、类型、成员数、`max_seq` |
+| `GET /api/messages?conv_id=&limit=` | 消息元数据；只显示密文字节数，不含明文 |
+| `GET /api/routes` | 用户 → 设备 → 节点的在线路由 |
+
+## 数据模型简述
+
+- **Conversation**：`conv_id`、`conv_key`、`kind`（单聊/群聊）、`max_seq`、`last_msg_at`、`join_seq`、`unread`。会话是序号分配的唯一权威；单聊 `conv_id` 由双方 UID 确定性推导。
+- **MemberState**：`read_seq / recv_seq / join_seq / unread`；`read_seq` 为用户级（跨端共享），`join_seq` 屏蔽入群前历史。
+- **Message**：`msg_id / conv_id / seq / sender_id / client_msg_id / msg_type / content(密文) / status / send_at / reply_to`。只追加不修改；`(sender_id, client_msg_id)` 与 `(conv_id, seq>0)` 唯一去重。
+- **状态机**：`sending → sent / failed`，`failed → sending`；`sent` 为终态。`seq = 0` 表示尚未拿到权威序号的本地 pending。
+- **Receipt**：送达 / 阅读 / 确认三层（`kind = 1/2/3`），确认隐含阅读、阅读隐含送达。
+- **同步**：读扩散（拉模式），消息只存一份，各端维护位点；`Pull(3)` 按 `(conv_id, seq)` 游标增量拉取。
+
+## 验证命令
+
+**所有 Rust 编译验证一律使用 release**（仓库根目录执行）：
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo test --workspace --release
+cargo build --release
+npm run web:build          # vue-tsc --noEmit && vite build
+npm run verify             # 串联 typecheck / web build / clippy / test / build（均 release）
+```
+
+条件集成测试（默认跳过）：
+
+```bash
+IM_TEST_DATABASE_URL=postgres://im:im_dev_password@127.0.0.1:5432/im \
+IM_TEST_REDIS_URL=redis://127.0.0.1:6379 \
+  cargo test --release -p im-server --test pg_redis_roundtrip
+IM_SMOKE_SERVER_URL=wss://127.0.0.1:9443 \
+  cargo test --release -p im-server --test container_smoke
+```
+
+CI（`.github/workflows/ci.yml`）在 Linux 上安装 WebKitGTK 后执行格式化检查与上述 release 验证，并单独构建服务端镜像；打 `v*` 标签或手动触发时构建 Windows NSIS 安装包并发布 Release。
+
+## 许可证
+
+Apache-2.0，见 [LICENSE](LICENSE)。第三方依赖说明见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

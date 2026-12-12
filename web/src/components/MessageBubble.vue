@@ -89,6 +89,34 @@ onUnmounted(() => {
 const attachmentUrl = computed(
   () => resolvedObjectUrl.value ?? props.message.attachment?.dataUrl ?? null,
 )
+
+function encodeParam(raw: string): string {
+  let out = ''
+  for (const byte of new TextEncoder().encode(raw)) {
+    if (
+      (byte >= 65 && byte <= 90) ||
+      (byte >= 97 && byte <= 122) ||
+      (byte >= 48 && byte <= 57) ||
+      byte === 45 || byte === 95 || byte === 46 || byte === 126
+    ) {
+      out += String.fromCharCode(byte)
+    } else {
+      out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+    }
+  }
+  return out
+}
+
+const fileCardLink = computed(() => {
+  const card = props.message.fileCard
+  if (!card) return ''
+  return `drafftink://drive/open?file=${encodeParam(card.file.fileId)}&cap=${encodeParam(card.capabilityJti)}`
+})
+
+async function copyFileCardLink(): Promise<void> {
+  if (fileCardLink.value) await navigator.clipboard?.writeText(fileCardLink.value)
+}
+
 const time = computed(() =>
   new Date(props.message.sendAt).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
@@ -197,11 +225,24 @@ function receiptCount(kind: ReceiptKind): number {
       >
         <div
           class="hula-bubble"
-          :class="{ 'attachment-bubble': message.attachment || message.forward || message.voice }"
+          :class="{ 'attachment-bubble': message.attachment || message.forward || message.voice || message.fileCard }"
           @contextmenu.prevent="menuVisible = true"
         >
           <button
-            v-if="message.forward"
+            v-if="message.fileCard"
+            type="button"
+            class="forward-card file-card"
+            :title="fileCardLink"
+            @click="copyFileCardLink"
+          >
+            <span class="forward-title">📄 {{ message.fileCard.title }}</span>
+            <span class="forward-count">
+              {{ formatSize(message.fileCard.file.sizeBytes) }} · {{ message.fileCard.file.mime }}
+            </span>
+            <span class="forward-preview">点击复制网盘深链</span>
+          </button>
+          <button
+            v-else-if="message.forward"
             type="button"
             class="forward-card"
             @click="emit('previewForward', message.forward)"
@@ -559,6 +600,14 @@ function receiptCount(kind: ReceiptKind): number {
 
 .forward-title {
   font-weight: 600;
+}
+
+.file-card {
+  width: 280px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--panel-soft);
 }
 
 .forward-count {

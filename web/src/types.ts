@@ -49,6 +49,24 @@ export interface VoiceView {
   objectKey: string
 }
 
+/** 跨产品 FileRef（来自 drafftink-contracts，wire 为 camelCase）。 */
+export interface FileRef {
+  fileId: string
+  objectKey: string
+  contentHash: string
+  sizeBytes: number
+  mime: string
+  versionId?: string | null
+  capabilityJti?: string | null
+}
+
+/** msgType=8 文件卡：只含网盘引用与能力卡券 ID。 */
+export interface FileCardView {
+  title: string
+  file: FileRef
+  capabilityJti: string
+}
+
 export interface MessageView {
   msgId: string
   convId: string
@@ -63,6 +81,7 @@ export interface MessageView {
   attachment: AttachmentView | null
   forward: ForwardView | null
   voice: VoiceView | null
+  fileCard?: FileCardView | null
   receipts: Receipt[]
 }
 

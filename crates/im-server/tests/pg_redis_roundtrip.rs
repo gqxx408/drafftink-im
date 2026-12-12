@@ -107,9 +107,7 @@ fn pg_redis_wss_send_pull_receipt_and_route() {
                 .query_async(&mut conn)
                 .await
                 .unwrap();
-            assert!(entries
-                .iter()
-                .any(|(device, _)| device == &device_check));
+            assert!(entries.iter().any(|(device, _)| device == &device_check));
         });
     })
     .join()

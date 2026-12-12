@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event'
 import type {
   BootstrapDto,
   Conversation,
+  FileCardView,
   ForwardItem,
   MessageBatchEvent,
   MessageView,
@@ -94,6 +95,19 @@ export function sendVoice(
   return invoke<MessageView>('send_voice', {
     convId,
     voice: { bytes, durationMs, mime, replyTo: replyTo ?? null },
+  })
+}
+
+/** 发送文件卡（msgType=8）：只传网盘引用与能力卡券 ID，不传文件字节。 */
+export function sendFileCard(
+  convId: string,
+  card: FileCardView,
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_file_card', {
+    convId,
+    card,
+    replyTo: replyTo ?? null,
   })
 }
 

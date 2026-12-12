@@ -5,8 +5,8 @@ use std::{path::Path, sync::Mutex};
 
 use im_domain::can_transition;
 use im_ports::{
-    Conversation, ConversationKind, ImError, Message, MessageStatus, MessageStore,
-    Receipt, ReceiptKind, Seq,
+    Conversation, ConversationKind, ImError, Message, MessageStatus, MessageStore, Receipt,
+    ReceiptKind, Seq,
 };
 use rusqlite::{params, Connection, ErrorCode, OptionalExtension, Row, Transaction};
 
@@ -75,7 +75,9 @@ impl SqliteMessageStore {
 
         // 兼容已有本地库：旧 messages 表没有 reply_to 列时补上。
         let has_reply_to = {
-            let mut stmt = conn.prepare("PRAGMA table_info(messages)").map_err(map_storage)?;
+            let mut stmt = conn
+                .prepare("PRAGMA table_info(messages)")
+                .map_err(map_storage)?;
             let columns = stmt
                 .query_map([], |row| row.get::<_, String>(1))
                 .map_err(map_storage)?;
@@ -148,10 +150,7 @@ fn receipt_from_row(row: &Row<'_>) -> rusqlite::Result<Receipt> {
     })
 }
 
-fn query_message(
-    tx: &Transaction<'_>,
-    msg_id: &str,
-) -> rusqlite::Result<Option<Message>> {
+fn query_message(tx: &Transaction<'_>, msg_id: &str) -> rusqlite::Result<Option<Message>> {
     tx.query_row(
         "SELECT msg_id, conv_id, seq, sender_id, client_msg_id, msg_type,
                 content, status, send_at, reply_to
@@ -222,7 +221,8 @@ impl MessageStore for SqliteMessageStore {
         let rows = stmt
             .query_map([], conversation_from_row)
             .map_err(map_storage)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_storage)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_storage)
     }
 
     fn insert_message(&self, msg: &Message) -> Result<(), ImError> {
@@ -383,7 +383,8 @@ impl MessageStore for SqliteMessageStore {
         let rows = stmt
             .query_map(params![conv_id, after_seq, limit], message_from_row)
             .map_err(map_storage)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_storage)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_storage)
     }
 
     fn advance_max_seq(&self, conv_id: &str, seq: Seq, at: i64) -> Result<(), ImError> {
@@ -491,7 +492,8 @@ impl MessageStore for SqliteMessageStore {
         let rows = stmt
             .query_map(params![conv_id], receipt_from_row)
             .map_err(map_storage)?;
-        rows.collect::<rusqlite::Result<Vec<_>>>().map_err(map_storage)
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_storage)
     }
 }
 
@@ -583,10 +585,7 @@ mod tests {
         db.set_read_seq(id, 6).unwrap();
         db.set_unread(id, im_domain::unread_count(8, 10, 0))
             .unwrap();
-        assert_eq!(
-            db.get_conversation(id).unwrap().unwrap().unread,
-            2
-        );
+        assert_eq!(db.get_conversation(id).unwrap().unwrap().unread, 2);
     }
 
     #[test]

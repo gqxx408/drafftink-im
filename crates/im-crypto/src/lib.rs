@@ -20,8 +20,8 @@ pub struct Aes256GcmCipher {
 impl Aes256GcmCipher {
     /// 密钥必须由组装层从安全存储加载；本 crate 不持久化、不记录密钥。
     pub fn new(key: [u8; KEY_LEN]) -> Self {
-        let cipher = Aes256Gcm::new_from_slice(&key)
-            .expect("AES-256-GCM key length is fixed at 32 bytes");
+        let cipher =
+            Aes256Gcm::new_from_slice(&key).expect("AES-256-GCM key length is fixed at 32 bytes");
         Self { cipher }
     }
 
@@ -56,7 +56,9 @@ impl Cipher for Aes256GcmCipher {
         }
         let (nonce_bytes, sealed) = cipher_text.split_at(NONCE_LEN);
         let nonce = Nonce::from_slice(nonce_bytes);
-        self.cipher.decrypt(nonce, sealed).map_err(|_| ImError::Crypto)
+        self.cipher
+            .decrypt(nonce, sealed)
+            .map_err(|_| ImError::Crypto)
     }
 }
 

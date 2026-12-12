@@ -50,7 +50,12 @@ impl Signer {
     }
 
     fn object_url(&self, key: &str) -> String {
-        format!("{}/{}/{}", self.endpoint.trim_end_matches('/'), self.bucket, key)
+        format!(
+            "{}/{}/{}",
+            self.endpoint.trim_end_matches('/'),
+            self.bucket,
+            key
+        )
     }
 
     /// 返回 Authorization 头、x-amz-date 与 payload hash。
@@ -68,12 +73,7 @@ impl Signer {
         let signed_headers = "host;x-amz-content-sha256;x-amz-date";
         let canonical_request = format!(
             "{}\n{}\n{}\n{}\n{}\n{}",
-            method,
-            canonical_uri,
-            "",
-            canonical_headers,
-            signed_headers,
-            payload_hash
+            method, canonical_uri, "", canonical_headers, signed_headers, payload_hash
         );
         let scope = format!("{}/{}/s3/aws4_request", date_stamp, self.region);
         let string_to_sign = format!(
@@ -187,7 +187,10 @@ impl ObjectStore for S3ObjectStore {
         if !response.status().is_success() {
             return Err(ImError::Storage);
         }
-        response.bytes().map(|b| b.to_vec()).map_err(|_| ImError::Storage)
+        response
+            .bytes()
+            .map(|b| b.to_vec())
+            .map_err(|_| ImError::Storage)
     }
 
     fn delete(&self, key: &str) -> Result<(), ImError> {

@@ -107,10 +107,7 @@ mod tests {
 
     #[test]
     fn status_transition_blocks_sent_rollback() {
-        assert!(can_transition(
-            MessageStatus::Sending,
-            MessageStatus::Sent
-        ));
+        assert!(can_transition(MessageStatus::Sending, MessageStatus::Sent));
         assert!(can_transition(
             MessageStatus::Sending,
             MessageStatus::Failed
@@ -119,10 +116,7 @@ mod tests {
             MessageStatus::Failed,
             MessageStatus::Sending
         ));
-        assert!(!can_transition(
-            MessageStatus::Sent,
-            MessageStatus::Failed
-        ));
+        assert!(!can_transition(MessageStatus::Sent, MessageStatus::Failed));
     }
 
     #[test]

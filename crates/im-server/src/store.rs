@@ -9,9 +9,7 @@ use std::{
 };
 
 use async_trait::async_trait;
-use im_ports::{
-    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind,
-};
+use im_ports::{Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind};
 use im_protocol::{error_frame, push_message_frame, push_receipt_frame, Cmd, Frame, PbMessage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -278,8 +276,11 @@ impl ServerStore for InMemoryStore {
     }
 
     async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError> {
-        if frame.conv_id.is_empty() || frame.sender_id.is_empty() || frame.client_msg_id.is_empty() {
-            return Ok(error_frame(ImError::invalid_argument("send_message").code()));
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() || frame.client_msg_id.is_empty()
+        {
+            return Ok(error_frame(
+                ImError::invalid_argument("send_message").code(),
+            ));
         }
 
         let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
@@ -307,7 +308,11 @@ impl ServerStore for InMemoryStore {
         } else {
             frame.msg_id.clone()
         };
-        let msg_type = if frame.msg_type == 0 { 1 } else { frame.msg_type };
+        let msg_type = if frame.msg_type == 0 {
+            1
+        } else {
+            frame.msg_type
+        };
         let pb = PbMessage {
             msg_id: msg_id.clone(),
             conv_id: frame.conv_id.clone(),
@@ -364,7 +369,9 @@ impl ServerStore for InMemoryStore {
             return Ok(error_frame(ImError::invalid_argument("receipt").code()));
         }
         if ReceiptKind::from_i64(frame.receipt_kind as i64).is_err() {
-            return Ok(error_frame(ImError::invalid_argument("receipt_kind").code()));
+            return Ok(error_frame(
+                ImError::invalid_argument("receipt_kind").code(),
+            ));
         }
         let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
         inner
@@ -561,9 +568,18 @@ mod tests {
     #[tokio::test]
     async fn sequence_is_session_scoped() {
         let store = InMemoryStore::default();
-        let a = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
-        let b = store.on_send_message(send_frame("teacher", "c2", "s_a_b")).await.unwrap();
-        let other = store.on_send_message(send_frame("teacher", "c3", "g_grade3")).await.unwrap();
+        let a = store
+            .on_send_message(send_frame("teacher", "c1", "s_a_b"))
+            .await
+            .unwrap();
+        let b = store
+            .on_send_message(send_frame("teacher", "c2", "s_a_b"))
+            .await
+            .unwrap();
+        let other = store
+            .on_send_message(send_frame("teacher", "c3", "g_grade3"))
+            .await
+            .unwrap();
         assert_eq!(a.seq, 1);
         assert_eq!(b.seq, 2);
         assert_eq!(other.seq, 1);
@@ -572,8 +588,14 @@ mod tests {
     #[tokio::test]
     async fn client_msg_id_is_idempotent() {
         let store = InMemoryStore::default();
-        let first = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
-        let retry = store.on_send_message(send_frame("teacher", "c1", "s_a_b")).await.unwrap();
+        let first = store
+            .on_send_message(send_frame("teacher", "c1", "s_a_b"))
+            .await
+            .unwrap();
+        let retry = store
+            .on_send_message(send_frame("teacher", "c1", "s_a_b"))
+            .await
+            .unwrap();
         assert_eq!(first.seq, retry.seq);
         assert_eq!(store.inner.lock().unwrap().messages["s_a_b"].len(), 1);
     }
@@ -582,7 +604,10 @@ mod tests {
     async fn pull_uses_exclusive_cursor() {
         let store = InMemoryStore::default();
         for i in 0..3 {
-            store.on_send_message(send_frame("teacher", &format!("c{i}"), "s_a_b")).await.unwrap();
+            store
+                .on_send_message(send_frame("teacher", &format!("c{i}"), "s_a_b"))
+                .await
+                .unwrap();
         }
         let result = store
             .on_pull(Frame {
@@ -595,20 +620,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(frame_cmd(&result), Cmd::PullResult);
-        assert_eq!(result.messages.iter().map(|m| m.seq).collect::<Vec<_>>(), vec![2, 3]);
+        assert_eq!(
+            result.messages.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            vec![2, 3]
+        );
     }
 
     #[tokio::test]
     async fn route_table_tracks_node_and_connection() {
         let store = InMemoryStore::default();
-        store.register_route("teacher", "desktop-1", "node-a", "conn-1").await.unwrap();
-        store.register_route("teacher", "phone-1", "node-a", "conn-2").await.unwrap();
+        store
+            .register_route("teacher", "desktop-1", "node-a", "conn-1")
+            .await
+            .unwrap();
+        store
+            .register_route("teacher", "phone-1", "node-a", "conn-2")
+            .await
+            .unwrap();
         let mut targets = store.route_targets("teacher").await.unwrap();
         targets.sort_by(|a, b| a.device_id.cmp(&b.device_id));
         assert_eq!(targets[0].conn_id, "conn-1");
         assert_eq!(targets[0].node_id, "node-a");
 
-        store.unregister_route("teacher", "desktop-1").await.unwrap();
+        store
+            .unregister_route("teacher", "desktop-1")
+            .await
+            .unwrap();
         assert_eq!(store.route_targets("teacher").await.unwrap().len(), 1);
     }
 
@@ -627,7 +664,10 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(
-            store.conversation_members("s_teacher_student").await.unwrap(),
+            store
+                .conversation_members("s_teacher_student")
+                .await
+                .unwrap(),
             vec!["student".to_owned(), "teacher".to_owned()]
         );
     }

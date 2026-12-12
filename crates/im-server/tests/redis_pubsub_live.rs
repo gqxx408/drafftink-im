@@ -24,8 +24,16 @@ async fn live_redis_pubsub_delivers_between_two_nodes() {
         return;
     };
 
-    let store_a = Arc::new(PgRedisStore::connect(&database_url, &redis_url).await.unwrap());
-    let store_b = Arc::new(PgRedisStore::connect(&database_url, &redis_url).await.unwrap());
+    let store_a = Arc::new(
+        PgRedisStore::connect(&database_url, &redis_url)
+            .await
+            .unwrap(),
+    );
+    let store_b = Arc::new(
+        PgRedisStore::connect(&database_url, &redis_url)
+            .await
+            .unwrap(),
+    );
     let node_a = ServerState::with_node_id(store_a.clone(), "live-node-a");
     let node_b = ServerState::with_node_id(store_b.clone(), "live-node-b");
 
@@ -82,7 +90,10 @@ async fn live_redis_pubsub_delivers_between_two_nodes() {
         timestamp: 1001,
         reply_to_msg_id: String::new(),
     };
-    node_a.fanout_message(conv_id, "teacher", &pb).await.unwrap();
+    node_a
+        .fanout_message(conv_id, "teacher", &pb)
+        .await
+        .unwrap();
 
     let pushed = timeout(Duration::from_secs(5), rx_b.recv())
         .await

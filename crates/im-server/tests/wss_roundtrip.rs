@@ -70,6 +70,12 @@ fn wss_protobuf_send_ack_pull_receipt_round_trip() {
 
     // 回执帧能走通服务端校验并返回 ACK。
     transport
-        .send_receipt(&msg.conv_id, &msg.msg_id, "teacher", ReceiptKind::Confirmed, 1)
+        .send_receipt(
+            &msg.conv_id,
+            &msg.msg_id,
+            "teacher",
+            ReceiptKind::Confirmed,
+            1,
+        )
         .unwrap();
 }

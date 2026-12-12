@@ -1,7 +1,37 @@
+# Rust
 /target
+/apps/desktop-tauri/target
+**/*.rs.bk
+
+# Tauri 生成物
+/apps/desktop-tauri/gen/schemas
+
+# Node / Vite
 /web/node_modules
 /web/dist
-/apps/desktop-tauri/target
-/apps/desktop-tauri/gen/schemas
+
+# 图标生成过程的草稿产物（正式图标在 apps/desktop-tauri/icons/）
+/generated-images/
+
+# 本地数据（SQLite WAL/SHM 与服务端 DB）
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-*
+im-data/
+
+# 环境变量与凭据
+.env
+.env.*
+!.env.example
+
+# 安装包产物
+*.msi
+*.exe
+*-setup.exe
+
+# 日志与系统文件
 *.log
 .DS_Store
+Thumbs.db

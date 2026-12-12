@@ -74,7 +74,7 @@ onUnmounted(() => {
 <template>
   <div class="app-shell">
     <nav class="rail" aria-label="主导航">
-      <div class="rail-logo">校</div>
+      <img class="rail-logo" src="./assets/app-icon.png" alt="校本 IM" />
       <div class="rail-btn active" title="消息">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.1 9.1 0 0 1-4-.9L3 21l1.9-4.8A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z" />
@@ -141,7 +141,7 @@ onUnmounted(() => {
 
   <div v-if="showServerDialog" class="server-dialog-mask">
     <div class="server-dialog" role="dialog" aria-modal="true" aria-labelledby="server-dialog-title">
-      <div class="dialog-logo">校</div>
+      <img class="dialog-logo" src="./assets/app-icon.png" alt="" />
       <h2 id="server-dialog-title">连接服务端</h2>
       <p class="dialog-desc">输入 WSS 服务端地址后保存，应用会自动重启并使用该地址。</p>
       <input
@@ -282,6 +282,15 @@ onUnmounted(() => {
 .dialog-primary:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+img.rail-logo,
+img.dialog-logo {
+  display: block;
+  padding: 0;
+  background: transparent;
+  box-shadow: none;
+  object-fit: contain;
 }
 </style>
 

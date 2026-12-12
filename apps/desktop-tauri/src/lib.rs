@@ -59,12 +59,12 @@ pub fn run() {
             };
 
             // 配置 IM_OBJECT_ENDPOINT 等变量时走 S3/MinIO；否则进程内存储，便于离线演示。
-            let object_store: Arc<dyn ObjectStore> =
-                if std::env::var("IM_OBJECT_ENDPOINT").is_ok() {
-                    Arc::new(S3ObjectStore::from_env()?)
-                } else {
-                    Arc::new(InMemoryObjectStore::default())
-                };
+            let object_store: Arc<dyn ObjectStore> = if std::env::var("IM_OBJECT_ENDPOINT").is_ok()
+            {
+                Arc::new(S3ObjectStore::from_env()?)
+            } else {
+                Arc::new(InMemoryObjectStore::default())
+            };
             let cipher_for_state: Arc<dyn Cipher> = cipher.clone();
 
             let service = Arc::new(ImService::new(
@@ -98,6 +98,7 @@ pub fn run() {
             commands::send_attachment,
             commands::get_attachment,
             commands::send_forward,
+            commands::send_file_card,
             commands::send_voice,
             commands::get_voice,
             commands::recall_message,

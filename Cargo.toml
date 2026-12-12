@@ -46,6 +46,9 @@ im-transport = { path = "crates/im-transport" }
 im-crypto = { path = "crates/im-crypto" }
 im-server = { path = "crates/im-server" }
 
+# 跨产品契约（DTO/事件/错误码）：drafftink 产品线共享，位于工作区根目录。
+drafftink-contracts = { path = "../drafftink-contracts" }
+
 # 外部依赖版本收拢。
 anyhow = "1"
 thiserror = "1"

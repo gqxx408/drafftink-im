@@ -86,6 +86,9 @@ fn message_and_receipt_fanout_to_online_devices() {
     let receipt_push = wait_for_push(&teacher, Cmd::PushReceipt);
     assert_eq!(receipt_push.msg_id, msg.msg_id);
     assert_eq!(receipt_push.sender_id, "student");
-    assert_eq!(receipt_push.receipt_kind, ReceiptKind::Confirmed.as_i64() as i32);
+    assert_eq!(
+        receipt_push.receipt_kind,
+        ReceiptKind::Confirmed.as_i64() as i32
+    );
     assert!(!receipt_push.silent);
 }

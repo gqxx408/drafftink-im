@@ -23,7 +23,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
             )
         }
         (None, None) => {
-            println!("[im-server] backend: in-memory (set DATABASE_URL + REDIS_URL for persistence)");
+            println!(
+                "[im-server] backend: in-memory (set DATABASE_URL + REDIS_URL for persistence)"
+            );
             (ServerState::default(), "memory")
         }
         _ => return Err("DATABASE_URL and REDIS_URL must be set together".into()),
@@ -50,7 +52,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         }
     }
 
-    println!("[im-server] WSS listening on wss://{}", listener.local_addr()?);
+    println!(
+        "[im-server] WSS listening on wss://{}",
+        listener.local_addr()?
+    );
     serve(listener, state).await?;
     Ok(())
 }

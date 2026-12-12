@@ -4,8 +4,8 @@
 use std::{fs, path::PathBuf};
 
 use im_ports::{
-    AttachmentRef, Conversation, ErrorPayload, ForwardPayload, ImError, MessageBatchEvent,
-    MessageView, VoiceRef,
+    AttachmentRef, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, ImError,
+    MessageBatchEvent, MessageView, VoiceRef,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -194,17 +194,18 @@ pub fn send_attachment(
         size: input.bytes.len() as i64,
         object_key: object_key.clone(),
     };
-    let view = match state
-        .service
-        .send_attachment_ref(&conv_id, &reference, input.reply_to.as_deref())
-    {
-        Ok(view) => view,
-        Err(err) => {
-            // 消息没写成就清理孤儿对象；清理失败也不覆盖原始错误。
-            let _ = state.object_store.delete(&object_key);
-            return Err(err.into());
-        }
-    };
+    let view =
+        match state
+            .service
+            .send_attachment_ref(&conv_id, &reference, input.reply_to.as_deref())
+        {
+            Ok(view) => view,
+            Err(err) => {
+                // 消息没写成就清理孤儿对象；清理失败也不覆盖原始错误。
+                let _ = state.object_store.delete(&object_key);
+                return Err(err.into());
+            }
+        };
     app.emit(
         EVENT_MESSAGE,
         MessageBatchEvent {
@@ -247,6 +248,30 @@ pub fn send_forward(
     let view = state
         .service
         .send_forward(&conv_id, &payload, reply_to.as_deref())?;
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+/// 文件卡（msgType=8）：前端传入网盘 FileRef 与能力卡券 ID，消息只存引用。
+#[tauri::command]
+pub fn send_file_card(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    card: FileCardPayload,
+    reply_to: Option<String>,
+) -> Result<MessageView, ErrorPayload> {
+    let view = state
+        .service
+        .send_file_card(&conv_id, &card, reply_to.as_deref())?;
     app.emit(
         EVENT_MESSAGE,
         MessageBatchEvent {

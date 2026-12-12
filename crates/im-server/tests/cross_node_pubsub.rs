@@ -107,7 +107,10 @@ async fn cross_node_message_is_published_and_delivered_by_target_node() {
         reply_to_msg_id: String::new(),
     };
 
-    node_a.fanout_message(conv_id, "teacher", &pb).await.unwrap();
+    node_a
+        .fanout_message(conv_id, "teacher", &pb)
+        .await
+        .unwrap();
 
     let published = store.published.lock().unwrap().clone();
     assert_eq!(published.len(), 1);
