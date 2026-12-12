@@ -19,6 +19,9 @@ WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY apps/desktop-tauri ./apps/desktop-tauri
+# Cargo.toml 用 path = "../drafftink-contracts"，从 /app 解析为 /drafftink-contracts。
+# CI/本地构建前需把契约仓库放到 context 的 .ci-contracts/（见 ci.yml）。
+COPY .ci-contracts /drafftink-contracts
 
 RUN cargo build --release -p im-server --locked
 

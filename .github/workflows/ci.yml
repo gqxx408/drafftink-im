@@ -102,6 +102,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # Dockerfile 里 Cargo.toml 的 path 依赖指向 ../drafftink-contracts，
+      # 需在 build context 内提供，再由 Dockerfile COPY 到容器根的同级目录。
+      - name: 拉取契约 crate（Docker build context）
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-contracts
+          path: .ci-contracts
+          fetch-depth: 1
+
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
 
