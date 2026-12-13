@@ -43,6 +43,7 @@ fn event_envelope_smoke_validate_and_topic() {
             file_id: "file-1".into(),
             content_hash: "a".repeat(64),
         },
+        causes: vec![],
     };
     assert!(envelope.validate().is_ok());
     assert_eq!(envelope.topic(), "file.uploaded");
