@@ -117,6 +117,16 @@ async function copyFileCardLink(): Promise<void> {
   if (fileCardLink.value) await navigator.clipboard?.writeText(fileCardLink.value)
 }
 
+const whiteboardCardLink = computed(() => {
+  const card = props.message.whiteboardCard
+  if (!card) return ''
+  return `drafftink://notes/open?file=${encodeParam(card.file.fileId)}&cap=${encodeParam(card.capabilityJti)}&hash=${encodeParam(card.docHash)}`
+})
+
+async function copyWhiteboardCardLink(): Promise<void> {
+  if (whiteboardCardLink.value) await navigator.clipboard?.writeText(whiteboardCardLink.value)
+}
+
 const time = computed(() =>
   new Date(props.message.sendAt).toLocaleTimeString('zh-CN', {
     hour: '2-digit',
@@ -225,11 +235,24 @@ function receiptCount(kind: ReceiptKind): number {
       >
         <div
           class="hula-bubble"
-          :class="{ 'attachment-bubble': message.attachment || message.forward || message.voice || message.fileCard }"
+          :class="{ 'attachment-bubble': message.attachment || message.forward || message.voice || message.fileCard || message.whiteboardCard }"
           @contextmenu.prevent="menuVisible = true"
         >
           <button
-            v-if="message.fileCard"
+            v-if="message.whiteboardCard"
+            type="button"
+            class="forward-card file-card"
+            :title="whiteboardCardLink"
+            @click="copyWhiteboardCardLink"
+          >
+            <span class="forward-title">🖊️ {{ message.whiteboardCard.title }}</span>
+            <span class="forward-count">
+              {{ formatSize(message.whiteboardCard.file.sizeBytes) }} · {{ message.whiteboardCard.docHash.slice(0, 12) }}
+            </span>
+            <span class="forward-preview">点击复制白板快照深链</span>
+          </button>
+          <button
+            v-else-if="message.fileCard"
             type="button"
             class="forward-card file-card"
             :title="fileCardLink"

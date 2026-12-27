@@ -7,6 +7,7 @@ import type {
   ForwardItem,
   MessageBatchEvent,
   MessageView,
+  WhiteboardCardView,
 } from './types'
 
 export const EVENT_MESSAGE = 'im://message'
@@ -105,6 +106,19 @@ export function sendFileCard(
   replyTo?: string | null,
 ): Promise<MessageView> {
   return invoke<MessageView>('send_file_card', {
+    convId,
+    card,
+    replyTo: replyTo ?? null,
+  })
+}
+
+/** 发送白板快照卡（msgType=9）：只传 `.drn` 快照的网盘引用、文档哈希与能力卡券 ID。 */
+export function sendWhiteboardCard(
+  convId: string,
+  card: WhiteboardCardView,
+  replyTo?: string | null,
+): Promise<MessageView> {
+  return invoke<MessageView>('send_whiteboard_card', {
     convId,
     card,
     replyTo: replyTo ?? null,

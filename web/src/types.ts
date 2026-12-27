@@ -67,6 +67,15 @@ export interface FileCardView {
   capabilityJti: string
 }
 
+/** msgType=9 白板快照卡：`.drn` 快照的网盘引用 + 文档哈希 + 能力卡券 ID。 */
+export interface WhiteboardCardView {
+  title: string
+  docHash: string
+  nodeId?: string | null
+  file: FileRef
+  capabilityJti: string
+}
+
 export interface MessageView {
   msgId: string
   convId: string
@@ -82,6 +91,7 @@ export interface MessageView {
   forward: ForwardView | null
   voice: VoiceView | null
   fileCard?: FileCardView | null
+  whiteboardCard?: WhiteboardCardView | null
   receipts: Receipt[]
 }
 

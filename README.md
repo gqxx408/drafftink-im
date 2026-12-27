@@ -38,7 +38,7 @@ workspace 共 10 个 crate，`default-members = ["apps/desktop-tauri"]`。分层
 
 `Cmd` 枚举取值：`Unspecified=0`、`SendMessage=1`、`MessageAck=2`、`Pull=3`、`PullResult=4`、`Receipt=5`、`ReceiptAck=6`、`Ping=7`、`Pong=8`、`Error=9`、`Join=10`、`JoinAck=11`、`PushMessage=12`、`PushReceipt=13`。`Join` 用于上报会话成员身份，服务端据此扇出。
 
-消息类型 `msg_type`：`1` 文本、`2` 图片、`3` 文件、`4/5` 转发、`6` 语音、`7` 撤回、`8` 跨产品文件卡（网盘 `FileRef` + 能力卡券 ID，只存引用，不含文件字节或密钥）。
+消息类型 `msg_type`：`1` 文本、`2` 图片、`3` 文件、`4/5` 转发、`6` 语音、`7` 撤回、`8` 跨产品文件卡（网盘 `FileRef` + 能力卡券 ID，只存引用，不含文件字节或密钥）、`9` 白板快照卡（契约 `WhiteboardCardPayload`：`.drn` 快照的网盘 `FileRef` + `docHash` + 能力卡券 ID；点击深链 `drafftink://notes/open?file=...&cap=...&hash=...` 由 drn 打开只读快照）。
 
 ## 快速开始
 

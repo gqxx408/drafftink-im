@@ -5,7 +5,7 @@ use std::{fs, path::PathBuf};
 
 use im_ports::{
     AttachmentRef, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, ImError,
-    MessageBatchEvent, MessageView, VoiceRef,
+    MessageBatchEvent, MessageView, VoiceRef, WhiteboardCardPayload,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -272,6 +272,30 @@ pub fn send_file_card(
     let view = state
         .service
         .send_file_card(&conv_id, &card, reply_to.as_deref())?;
+    app.emit(
+        EVENT_MESSAGE,
+        MessageBatchEvent {
+            conv_id: conv_id.clone(),
+            messages: vec![view.clone()],
+            silent: false,
+        },
+    )
+    .map_err(|_| emit_failure())?;
+    Ok(view)
+}
+
+/// 白板快照卡（msgType=9）：前端传入 `.drn` 快照的网盘 FileRef、文档哈希与能力卡券 ID。
+#[tauri::command]
+pub fn send_whiteboard_card(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+    card: WhiteboardCardPayload,
+    reply_to: Option<String>,
+) -> Result<MessageView, ErrorPayload> {
+    let view = state
+        .service
+        .send_whiteboard_card(&conv_id, &card, reply_to.as_deref())?;
     app.emit(
         EVENT_MESSAGE,
         MessageBatchEvent {

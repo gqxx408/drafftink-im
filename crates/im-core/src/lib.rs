@@ -10,7 +10,7 @@ use im_ports::{
     AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
     FileCardPayload, ForwardPayload, ForwardView, ImError, Message, MessageStatus, MessageStore,
     MessageView, Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef,
-    MSG_TYPE_FILE_CARD,
+    WhiteboardCardPayload, MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
 };
 use uuid::Uuid;
 
@@ -182,6 +182,21 @@ where
         }
         let json = serde_json::to_vec(card).map_err(|_| ImError::Storage)?;
         self.send_encrypted(conv_id, MSG_TYPE_FILE_CARD, json, reply_to)
+    }
+
+    /// 白板快照卡（msgType=9）：载荷为 `.drn` 快照的网盘 FileRef + 文档哈希 + 能力卡券 ID，
+    /// 不传文件字节；点击经深链在 drn 中打开只读快照（默认分享快照而非实时协作）。
+    pub fn send_whiteboard_card(
+        &self,
+        conv_id: &str,
+        card: &WhiteboardCardPayload,
+        reply_to: Option<&str>,
+    ) -> Result<MessageView, ImError> {
+        if !card.is_well_formed() {
+            return Err(ImError::invalid_argument("whiteboardCard"));
+        }
+        let json = serde_json::to_vec(card).map_err(|_| ImError::Storage)?;
+        self.send_encrypted(conv_id, MSG_TYPE_WHITEBOARD_CARD, json, reply_to)
     }
 
     /// 转发消息：单条 msgType=4，合并转发 msgType=5；载荷只含展示快照。
@@ -424,77 +439,95 @@ where
 
     fn to_view(&self, msg: &Message) -> Result<MessageView, ImError> {
         let plain = self.cipher.decrypt(&msg.content)?;
-        let (content_text, attachment, forward, voice, file_card) = match msg.msg_type {
-            2 | 3 => {
-                let payload: AttachmentPayload = serde_json::from_slice(&plain)
-                    .map_err(|_| ImError::invalid_argument("attachment"))?;
-                let label = if msg.msg_type == 2 {
-                    "[图片]"
-                } else {
-                    "[文件]"
-                };
-                (
-                    format!("{} {}", label, payload.name),
-                    Some(AttachmentView {
-                        name: payload.name,
-                        mime: payload.mime,
-                        size: payload.size,
-                        data_url: payload.data_url,
-                        object_key: payload.object_key,
-                    }),
+        let (content_text, attachment, forward, voice, file_card, whiteboard_card) =
+            match msg.msg_type {
+                2 | 3 => {
+                    let payload: AttachmentPayload = serde_json::from_slice(&plain)
+                        .map_err(|_| ImError::invalid_argument("attachment"))?;
+                    let label = if msg.msg_type == 2 {
+                        "[图片]"
+                    } else {
+                        "[文件]"
+                    };
+                    (
+                        format!("{} {}", label, payload.name),
+                        Some(AttachmentView {
+                            name: payload.name,
+                            mime: payload.mime,
+                            size: payload.size,
+                            data_url: payload.data_url,
+                            object_key: payload.object_key,
+                        }),
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                MSG_TYPE_FILE_CARD => {
+                    let payload: FileCardPayload = serde_json::from_slice(&plain)
+                        .map_err(|_| ImError::invalid_argument("fileCard"))?;
+                    (
+                        format!("[文件] {}", payload.title),
+                        None,
+                        None,
+                        None,
+                        Some(payload),
+                        None,
+                    )
+                }
+                MSG_TYPE_WHITEBOARD_CARD => {
+                    let payload: WhiteboardCardPayload = serde_json::from_slice(&plain)
+                        .map_err(|_| ImError::invalid_argument("whiteboardCard"))?;
+                    (
+                        format!("[白板] {}", payload.title),
+                        None,
+                        None,
+                        None,
+                        None,
+                        Some(payload),
+                    )
+                }
+                4 | 5 => {
+                    let payload: ForwardPayload = serde_json::from_slice(&plain)
+                        .map_err(|_| ImError::invalid_argument("forward"))?;
+                    let count = payload.items.len();
+                    let text = format!("[{}]（{} 条）", payload.title, count);
+                    (
+                        text,
+                        None,
+                        Some(ForwardView {
+                            title: payload.title,
+                            items: payload.items,
+                        }),
+                        None,
+                        None,
+                        None,
+                    )
+                }
+                6 => {
+                    let payload: VoicePayload = serde_json::from_slice(&plain)
+                        .map_err(|_| ImError::invalid_argument("voice"))?;
+                    let seconds = payload.duration_ms / 1000;
+                    (
+                        format!("[语音] {} 秒", seconds),
+                        None,
+                        None,
+                        Some(payload),
+                        None,
+                        None,
+                    )
+                }
+                7 => ("[消息已撤回]".to_owned(), None, None, None, None, None),
+                _ => (
+                    String::from_utf8_lossy(&plain).into_owned(),
                     None,
                     None,
                     None,
-                )
-            }
-            MSG_TYPE_FILE_CARD => {
-                let payload: FileCardPayload = serde_json::from_slice(&plain)
-                    .map_err(|_| ImError::invalid_argument("fileCard"))?;
-                (
-                    format!("[文件] {}", payload.title),
                     None,
                     None,
-                    None,
-                    Some(payload),
-                )
-            }
-            4 | 5 => {
-                let payload: ForwardPayload = serde_json::from_slice(&plain)
-                    .map_err(|_| ImError::invalid_argument("forward"))?;
-                let count = payload.items.len();
-                let text = format!("[{}]（{} 条）", payload.title, count);
-                (
-                    text,
-                    None,
-                    Some(ForwardView {
-                        title: payload.title,
-                        items: payload.items,
-                    }),
-                    None,
-                    None,
-                )
-            }
-            6 => {
-                let payload: VoicePayload = serde_json::from_slice(&plain)
-                    .map_err(|_| ImError::invalid_argument("voice"))?;
-                let seconds = payload.duration_ms / 1000;
-                (
-                    format!("[语音] {} 秒", seconds),
-                    None,
-                    None,
-                    Some(payload),
-                    None,
-                )
-            }
-            7 => ("[消息已撤回]".to_owned(), None, None, None, None),
-            _ => (
-                String::from_utf8_lossy(&plain).into_owned(),
-                None,
-                None,
-                None,
-                None,
-            ),
-        };
+                ),
+            };
         let receipts = self
             .store
             .list_receipts(&msg.conv_id)?
@@ -517,6 +550,7 @@ where
             forward,
             voice,
             file_card,
+            whiteboard_card,
             receipts,
         })
     }
@@ -587,6 +621,51 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(saved[0].msg_type, MSG_TYPE_FILE_CARD);
         assert_eq!(view.file_card.unwrap().file.file_id, "file-1");
+    }
+
+    #[test]
+    fn whiteboard_card_round_trip_carries_snapshot_reference_only() {
+        use im_ports::CrossProductFileRef;
+
+        let (svc, _transport) = service();
+        let conv = svc
+            .ensure_single_conversation("student_9", "学生 9")
+            .unwrap();
+        let card = WhiteboardCardPayload {
+            title: "一次函数板书".into(),
+            doc_hash: "c".repeat(64),
+            node_id: Some("node-1".into()),
+            file: CrossProductFileRef {
+                file_id: "file-9".into(),
+                object_key: "d/school-1/ab/cd/board.drn".into(),
+                content_hash: "d".repeat(64),
+                size_bytes: 4096,
+                mime: "application/x-drn".into(),
+                version_id: None,
+                capability_jti: None,
+            },
+            capability_jti: "jti-9".into(),
+        };
+        let view = svc
+            .send_whiteboard_card(&conv.conv_id, &card, None)
+            .unwrap();
+        assert_eq!(view.msg_type, MSG_TYPE_WHITEBOARD_CARD);
+        assert_eq!(view.content_text, "[白板] 一次函数板书");
+        let got = view.whiteboard_card.unwrap();
+        assert_eq!(got.doc_hash, "c".repeat(64));
+        assert_eq!(got.file.file_id, "file-9");
+        assert_eq!(got.capability_jti, "jti-9");
+
+        // 重新读出（解密 → to_view）仍还原同一张白板快照卡。
+        let saved = svc.list_messages(&conv.conv_id, 10).unwrap();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].msg_type, MSG_TYPE_WHITEBOARD_CARD);
+        assert_eq!(saved[0].whiteboard_card.as_ref(), Some(&card));
+
+        // 非法卡（doc_hash 非 sha256）拒绝发送。
+        let mut bad = card;
+        bad.doc_hash = "bad".into();
+        assert!(svc.send_whiteboard_card(&conv.conv_id, &bad, None).is_err());
     }
 
     #[test]

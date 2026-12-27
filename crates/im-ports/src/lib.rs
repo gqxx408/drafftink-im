@@ -11,6 +11,7 @@ use drafftink_contracts::FileRef;
 use serde::{Deserialize, Serialize};
 
 pub use drafftink_contracts::FileRef as CrossProductFileRef;
+pub use drafftink_contracts::{whiteboard_card_deep_link, WhiteboardCardPayload};
 
 pub type UserId = String;
 pub type ConvId = String;
@@ -19,8 +20,13 @@ pub type ClientMsgId = String;
 pub type Seq = i64;
 
 /// msg_type=1 文本，2 图片，3 文件，4/5 转发，6 语音，7 撤回；
-/// 8 留给跨产品文件卡（校本网盘 FileRef + 能力卡券）。
+/// 8 留给跨产品文件卡（校本网盘 FileRef + 能力卡券）；
+/// 9 为白板快照卡（`.drn` 快照的 FileRef + 文档哈希 + 能力卡券）。
 pub const MSG_TYPE_FILE_CARD: i32 = 8;
+pub const MSG_TYPE_WHITEBOARD_CARD: i32 = 9;
+
+/// 白板快照卡载荷/视图：复用 contracts 的跨产品定义（drn 出卡、IM 传卡同一份口径）。
+pub type WhiteboardCardView = WhiteboardCardPayload;
 
 /// 文件卡载荷：只含网盘引用与能力卡券 ID，不含文件字节或密钥。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -304,6 +310,9 @@ pub struct MessageView {
     /// msg_type=8 的文件卡视图；其余消息为 None。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_card: Option<FileCardView>,
+    /// msg_type=9 的白板快照卡视图；其余消息为 None。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whiteboard_card: Option<WhiteboardCardView>,
     pub receipts: Vec<Receipt>,
 }
 

@@ -99,6 +99,7 @@ pub fn run() {
             commands::get_attachment,
             commands::send_forward,
             commands::send_file_card,
+            commands::send_whiteboard_card,
             commands::send_voice,
             commands::get_voice,
             commands::recall_message,
