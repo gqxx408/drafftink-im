@@ -83,8 +83,28 @@ impl PgRedisStore {
                 eprintln!("[pg] connect failed: {err}");
                 ImError::Storage
             })?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await.map_err(|err| {
-            eprintln!("[pg] schema failed: {err}");
+        // 多实例/并发测试同时启动时，CREATE TABLE IF NOT EXISTS 仍可能竞争
+        // pg_type_typname_nsp_index；用事务级 advisory lock 串行化建表。
+        let mut tx = pool.begin().await.map_err(|err| {
+            eprintln!("[pg] schema tx failed: {err}");
+            ImError::Storage
+        })?;
+        sqlx::query("SELECT pg_advisory_xact_lock(884201)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                eprintln!("[pg] schema lock failed: {err}");
+                ImError::Storage
+            })?;
+        sqlx::raw_sql(SCHEMA)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                eprintln!("[pg] schema failed: {err}");
+                ImError::Storage
+            })?;
+        tx.commit().await.map_err(|err| {
+            eprintln!("[pg] schema commit failed: {err}");
             ImError::Storage
         })?;
 
