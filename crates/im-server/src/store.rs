@@ -29,6 +29,22 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
     async fn on_send_message(&self, frame: Frame) -> Result<Frame, ImError>;
     async fn on_pull(&self, frame: Frame) -> Result<Frame, ImError>;
     async fn on_receipt(&self, frame: Frame) -> Result<Frame, ImError>;
+    async fn on_create_group(&self, _frame: Frame) -> Result<Frame, ImError> {
+        Ok(error_frame(ImError::NotFound.code()))
+    }
+    async fn on_invite_members(&self, _frame: Frame) -> Result<Frame, ImError> {
+        Ok(error_frame(ImError::NotFound.code()))
+    }
+    async fn on_leave_group(&self, _frame: Frame) -> Result<Frame, ImError> {
+        Ok(error_frame(ImError::NotFound.code()))
+    }
+    async fn on_list_users(&self, _frame: Frame) -> Result<Frame, ImError> {
+        Ok(Frame {
+            cmd: Cmd::ListUsersAck as i32,
+            users: self.list_users().await?,
+            ..Default::default()
+        })
+    }
 
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
     async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
@@ -145,6 +161,22 @@ impl ServerState {
         self.store.on_receipt(frame).await
     }
 
+    pub async fn on_create_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_create_group(frame).await
+    }
+
+    pub async fn on_invite_members(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_invite_members(frame).await
+    }
+
+    pub async fn on_leave_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_leave_group(frame).await
+    }
+
+    pub async fn on_list_users(&self, frame: Frame) -> Result<Frame, ImError> {
+        self.store.on_list_users(frame).await
+    }
+
     pub async fn subscribe_push(&self) -> Result<(), ImError> {
         self.store
             .subscribe_push(&self.node_id, self.registry.clone())
@@ -253,6 +285,20 @@ struct InMemoryInner {
     receipt_count: usize,
     routes: HashMap<String, HashMap<String, RouteTarget>>,
     members: HashMap<String, HashSet<String>>,
+    groups: HashMap<String, (String, String)>,
+}
+
+fn ensure_group_member(inner: &InMemoryInner, conv_id: &str, user_id: &str) -> Result<(), ImError> {
+    if inner.groups.contains_key(conv_id) {
+        let is_member = inner
+            .members
+            .get(conv_id)
+            .is_some_and(|set| set.contains(user_id));
+        if !is_member {
+            return Err(ImError::Unauthorized);
+        }
+    }
+    Ok(())
 }
 
 #[async_trait]
@@ -262,6 +308,9 @@ impl ServerStore for InMemoryStore {
             return Ok(error_frame(ImError::invalid_argument("join").code()));
         }
         let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if let Err(err) = ensure_group_member(&inner, &frame.conv_id, &frame.sender_id) {
+            return Ok(error_frame(err.code()));
+        }
         inner
             .members
             .entry(frame.conv_id.clone())
@@ -284,6 +333,9 @@ impl ServerStore for InMemoryStore {
         }
 
         let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if let Err(err) = ensure_group_member(&inner, &frame.conv_id, &frame.sender_id) {
+            return Ok(error_frame(err.code()));
+        }
         inner
             .members
             .entry(frame.conv_id.clone())
@@ -340,6 +392,9 @@ impl ServerStore for InMemoryStore {
             return Ok(error_frame(ImError::invalid_argument("conv_id").code()));
         }
         let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if let Err(err) = ensure_group_member(&inner, &frame.conv_id, &frame.sender_id) {
+            return Ok(error_frame(err.code()));
+        }
         let after_seq = frame.seq;
         let limit = frame.limit.max(0) as usize;
         let messages = inner
@@ -374,6 +429,9 @@ impl ServerStore for InMemoryStore {
             ));
         }
         let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if let Err(err) = ensure_group_member(&inner, &frame.conv_id, &frame.sender_id) {
+            return Ok(error_frame(err.code()));
+        }
         inner
             .members
             .entry(frame.conv_id.clone())
@@ -385,6 +443,88 @@ impl ServerStore for InMemoryStore {
             msg_id: frame.msg_id,
             conv_id: frame.conv_id,
             seq: frame.seq,
+            ..Default::default()
+        })
+    }
+
+    async fn on_create_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        let title = frame.group_name.trim();
+        if title.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(
+                ImError::invalid_argument("create_group").code(),
+            ));
+        }
+        let conv_id = format!("g_{}", Uuid::new_v4().simple());
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut members = HashSet::new();
+        members.insert(frame.sender_id.clone());
+        for id in &frame.member_ids {
+            if !id.trim().is_empty() {
+                members.insert(id.trim().to_owned());
+            }
+        }
+        inner.members.insert(conv_id.clone(), members.clone());
+        inner
+            .groups
+            .insert(conv_id.clone(), (title.to_owned(), frame.sender_id.clone()));
+        Ok(Frame {
+            cmd: Cmd::CreateGroupAck as i32,
+            conv_id,
+            sender_id: frame.sender_id,
+            group_name: title.to_owned(),
+            member_ids: members.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn on_invite_members(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(
+                ImError::invalid_argument("invite_members").code(),
+            ));
+        }
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if inner.groups.contains_key(&frame.conv_id) {
+            let members = inner.members.get(&frame.conv_id).ok_or(ImError::NotFound)?;
+            if !members.contains(&frame.sender_id) {
+                return Ok(error_frame(ImError::Unauthorized.code()));
+            }
+        }
+        let members = inner.members.entry(frame.conv_id.clone()).or_default();
+        for id in &frame.member_ids {
+            if !id.trim().is_empty() {
+                members.insert(id.trim().to_owned());
+            }
+        }
+        let mut all: Vec<String> = members.iter().cloned().collect();
+        all.sort();
+        Ok(Frame {
+            cmd: Cmd::InviteMembersAck as i32,
+            conv_id: frame.conv_id,
+            member_ids: all,
+            ..Default::default()
+        })
+    }
+
+    async fn on_leave_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("leave_group").code()));
+        }
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        if inner.groups.contains_key(&frame.conv_id) {
+            if let Some((_, owner)) = inner.groups.get(&frame.conv_id) {
+                if owner == &frame.sender_id {
+                    return Ok(error_frame(ImError::Conflict.code()));
+                }
+            }
+        }
+        if let Some(members) = inner.members.get_mut(&frame.conv_id) {
+            members.remove(&frame.sender_id);
+        }
+        Ok(Frame {
+            cmd: Cmd::LeaveGroupAck as i32,
+            conv_id: frame.conv_id,
+            sender_id: frame.sender_id,
             ..Default::default()
         })
     }
@@ -465,6 +605,11 @@ impl ServerStore for InMemoryStore {
             .map(|(conv_id, messages)| {
                 let max_seq = inner.seq.get(conv_id).copied().unwrap_or(0);
                 let last_msg_at = messages.last().map(|m| m.timestamp).unwrap_or(0);
+                let title = inner
+                    .groups
+                    .get(conv_id)
+                    .map(|(title, _)| title.clone())
+                    .unwrap_or_else(|| conv_id.clone());
                 Conversation {
                     conv_id: conv_id.clone(),
                     conv_key: conv_id.clone(),
@@ -473,7 +618,7 @@ impl ServerStore for InMemoryStore {
                     } else {
                         ConversationKind::Single
                     },
-                    title: conv_id.clone(),
+                    title,
                     max_seq,
                     last_msg_at,
                     join_seq: 0,
@@ -670,5 +815,69 @@ mod tests {
                 .unwrap(),
             vec!["student".to_owned(), "teacher".to_owned()]
         );
+    }
+
+    #[tokio::test]
+    async fn created_group_enforces_membership() {
+        let store = InMemoryStore::default();
+        let created = store
+            .on_create_group(Frame {
+                cmd: Cmd::CreateGroup as i32,
+                sender_id: "teacher".into(),
+                group_name: "三年级教研组".into(),
+                member_ids: vec!["student".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&created), Cmd::CreateGroupAck);
+        let conv_id = created.conv_id.clone();
+        assert!(conv_id.starts_with("g_"));
+        assert_eq!(created.member_ids.len(), 2);
+        assert_eq!(
+            store.conversation_members(&conv_id).await.unwrap(),
+            vec!["student".to_owned(), "teacher".to_owned()]
+        );
+        let outsider = store
+            .on_send_message(send_frame("outsider", "c1", &conv_id))
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&outsider), Cmd::Error);
+        assert_eq!(outsider.error_code, ImError::Unauthorized.code());
+        let member = store
+            .on_send_message(send_frame("student", "c2", &conv_id))
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&member), Cmd::MessageAck);
+        assert_eq!(member.seq, 1);
+
+        let invited = store
+            .on_invite_members(Frame {
+                cmd: Cmd::InviteMembers as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "teacher".into(),
+                member_ids: vec!["parent".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&invited), Cmd::InviteMembersAck);
+        assert!(invited.member_ids.contains(&"parent".to_owned()));
+
+        let left = store
+            .on_leave_group(Frame {
+                cmd: Cmd::LeaveGroup as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "student".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(frame_cmd(&left), Cmd::LeaveGroupAck);
+        assert!(!store
+            .conversation_members(&conv_id)
+            .await
+            .unwrap()
+            .contains(&"student".to_owned()));
     }
 }

@@ -67,12 +67,12 @@ pub fn run() {
             };
             let cipher_for_state: Arc<dyn Cipher> = cipher.clone();
 
-            let service = Arc::new(ImService::new(
-                store,
-                Arc::new(transport),
-                cipher,
-                "teacher_1".to_owned(),
-            ));
+            let mut service =
+                ImService::new(store, Arc::new(transport), cipher, "teacher_1".to_owned());
+            if let Some(ws) = ws_transport.clone() {
+                service = service.with_group_admin(ws);
+            }
+            let service = Arc::new(service);
 
             if let Some(ws) = ws_transport.clone() {
                 spawn_push_worker(app.handle().clone(), service.clone(), ws);
@@ -91,6 +91,11 @@ pub fn run() {
             commands::server_url,
             commands::set_server_url,
             commands::bootstrap,
+            commands::create_group,
+            commands::invite_members,
+            commands::leave_group,
+            commands::group_members,
+            commands::list_users,
             commands::list_conversations,
             commands::list_messages,
             commands::sync_conversation,

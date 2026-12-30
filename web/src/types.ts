@@ -101,6 +101,13 @@ export interface MessageBatchEvent {
   silent: boolean
 }
 
+export interface GroupInfo {
+  convId: string
+  title: string
+  ownerId: string
+  members: string[]
+}
+
 export interface BootstrapDto {
   me: string
   activeConvId: string

@@ -4,7 +4,7 @@
 use std::{fs, path::PathBuf};
 
 use im_ports::{
-    AttachmentRef, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, ImError,
+    AttachmentRef, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, GroupInfo, ImError,
     MessageBatchEvent, MessageView, VoiceRef, WhiteboardCardPayload,
 };
 use serde::{Deserialize, Serialize};
@@ -89,6 +89,61 @@ pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, ErrorPayloa
         conversations,
         messages,
     })
+}
+
+#[tauri::command]
+pub fn create_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    title: String,
+    member_ids: Vec<String>,
+) -> Result<GroupInfo, ErrorPayload> {
+    let info = state.service.create_group(&title, &member_ids)?;
+    if let Some(ws) = state.ws_transport.as_ref() {
+        ws.join(&info.conv_id)?;
+    }
+    let conversations = state.service.list_conversations()?;
+    app.emit(EVENT_CONVERSATIONS, conversations)
+        .map_err(|_| emit_failure())?;
+    Ok(info)
+}
+
+#[tauri::command]
+pub fn invite_members(
+    state: State<'_, AppState>,
+    conv_id: String,
+    member_ids: Vec<String>,
+) -> Result<Vec<String>, ErrorPayload> {
+    state
+        .service
+        .invite_members(&conv_id, &member_ids)
+        .map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn leave_group(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<(), ErrorPayload> {
+    state.service.leave_group(&conv_id)?;
+    let conversations = state.service.list_conversations()?;
+    app.emit(EVENT_CONVERSATIONS, conversations)
+        .map_err(|_| emit_failure())?;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn group_members(
+    state: State<'_, AppState>,
+    conv_id: String,
+) -> Result<Vec<String>, ErrorPayload> {
+    state.service.group_members(&conv_id).map_err(Into::into)
+}
+
+#[tauri::command]
+pub fn list_users(state: State<'_, AppState>) -> Result<Vec<String>, ErrorPayload> {
+    state.service.list_users().map_err(Into::into)
 }
 
 #[tauri::command]

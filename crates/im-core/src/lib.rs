@@ -8,9 +8,9 @@ use chrono::Utc;
 use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
     AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
-    FileCardPayload, ForwardPayload, ForwardView, ImError, Message, MessageStatus, MessageStore,
-    MessageView, Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef,
-    WhiteboardCardPayload, MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
+    FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError, Message,
+    MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport, UserId,
+    VoicePayload, VoiceRef, WhiteboardCardPayload, MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
 };
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ where
     transport: Arc<T>,
     cipher: Arc<C>,
     me: UserId,
+    group_admin: Option<Arc<dyn GroupAdmin>>,
 }
 
 impl<S, T: ?Sized, C> ImService<S, T, C>
@@ -38,11 +39,106 @@ where
             transport,
             cipher,
             me,
+            group_admin: None,
         }
+    }
+
+    /// 接入 WSS 群管理；未接入时 create_group 走本地离线演示兜底。
+    pub fn with_group_admin(mut self, admin: Arc<dyn GroupAdmin>) -> Self {
+        self.group_admin = Some(admin);
+        self
     }
 
     pub fn me(&self) -> &str {
         &self.me
+    }
+
+    /// 建群：conv_id 由服务端生成时以服务端为准，避免跨端冲突。
+    pub fn create_group(&self, title: &str, member_ids: &[UserId]) -> Result<GroupInfo, ImError> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(ImError::invalid_argument("title"));
+        }
+        let mut members = std::collections::BTreeSet::new();
+        for id in member_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() && trimmed != self.me {
+                members.insert(trimmed.to_owned());
+            }
+        }
+        let candidates: Vec<UserId> = members.into_iter().collect();
+        let info = match self.group_admin.as_ref() {
+            Some(admin) => admin.create_group(title, &candidates)?,
+            None => {
+                let mut all = vec![self.me.clone()];
+                all.extend(candidates);
+                all.sort();
+                GroupInfo {
+                    conv_id: group_conv_id(&Uuid::new_v4().simple().to_string())?,
+                    title: title.to_owned(),
+                    owner_id: self.me.clone(),
+                    members: all,
+                }
+            }
+        };
+        let group_id = info
+            .conv_id
+            .strip_prefix("g_")
+            .unwrap_or(info.conv_id.as_str());
+        self.ensure_group_conversation(group_id, &info.title)?;
+        self.store
+            .replace_conversation_members(&info.conv_id, &info.members)?;
+        Ok(info)
+    }
+
+    pub fn invite_members(
+        &self,
+        conv_id: &str,
+        member_ids: &[UserId],
+    ) -> Result<Vec<UserId>, ImError> {
+        let members = match self.group_admin.as_ref() {
+            Some(admin) => admin.invite_members(conv_id, member_ids)?,
+            None => {
+                let mut all: std::collections::BTreeSet<UserId> = self
+                    .store
+                    .conversation_members(conv_id)?
+                    .into_iter()
+                    .collect();
+                for id in member_ids {
+                    let trimmed = id.trim();
+                    if !trimmed.is_empty() {
+                        all.insert(trimmed.to_owned());
+                    }
+                }
+                all.into_iter().collect()
+            }
+        };
+        self.store.replace_conversation_members(conv_id, &members)?;
+        Ok(members)
+    }
+
+    pub fn leave_group(&self, conv_id: &str) -> Result<(), ImError> {
+        if let Some(admin) = self.group_admin.as_ref() {
+            admin.leave_group(conv_id)?;
+        }
+        let members: Vec<UserId> = self
+            .store
+            .conversation_members(conv_id)?
+            .into_iter()
+            .filter(|id| id != &self.me)
+            .collect();
+        self.store.replace_conversation_members(conv_id, &members)
+    }
+
+    pub fn group_members(&self, conv_id: &str) -> Result<Vec<UserId>, ImError> {
+        self.store.conversation_members(conv_id)
+    }
+
+    pub fn list_users(&self) -> Result<Vec<UserId>, ImError> {
+        match self.group_admin.as_ref() {
+            Some(admin) => admin.list_users(),
+            None => self.store.list_known_users(),
+        }
     }
 
     pub fn ensure_single_conversation(
@@ -886,5 +982,35 @@ mod tests {
             ImError::InvalidArgument
         );
         assert!(svc.list_messages(&conv.conv_id, 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn create_group_persists_members_and_supports_invite() {
+        let (svc, _transport) = service();
+        let info = svc
+            .create_group("三年级教研组", &["student_9".into(), "teacher_1".into()])
+            .unwrap();
+        assert!(info.conv_id.starts_with("g_"));
+        assert_eq!(info.title, "三年级教研组");
+        assert_eq!(info.owner_id, "teacher_1");
+        assert_eq!(info.members, vec!["student_9", "teacher_1"]);
+        assert_eq!(svc.group_members(&info.conv_id).unwrap(), info.members);
+        let conv = svc
+            .list_conversations()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.conv_id == info.conv_id)
+            .unwrap();
+        assert_eq!(conv.title, "三年级教研组");
+
+        let members = svc
+            .invite_members(&info.conv_id, &["student_8".into()])
+            .unwrap();
+        assert_eq!(members, vec!["student_8", "student_9", "teacher_1"]);
+        svc.leave_group(&info.conv_id).unwrap();
+        assert_eq!(
+            svc.group_members(&info.conv_id).unwrap(),
+            vec!["student_8", "student_9"]
+        );
     }
 }

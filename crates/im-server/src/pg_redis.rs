@@ -11,6 +11,7 @@ use im_ports::{Conversation, ConversationKind, ImError, Message, MessageStatus, 
 use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
 use redis::Client;
 use sqlx::{postgres::PgPoolOptions, PgPool};
+use uuid::Uuid;
 
 use crate::store::{ack_frame, now_millis, ConnectionRegistry, RouteTarget, ServerStore};
 
@@ -53,6 +54,13 @@ CREATE TABLE IF NOT EXISTS conversation_members (
   user_id  TEXT NOT NULL,
   join_seq BIGINT NOT NULL DEFAULT 0,
   PRIMARY KEY (conv_id, user_id)
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+  conv_id    TEXT PRIMARY KEY REFERENCES conversations(conv_id),
+  title      TEXT NOT NULL,
+  owner_id   TEXT NOT NULL,
+  created_at BIGINT NOT NULL
 );
 ";
 
@@ -117,6 +125,31 @@ impl PgRedisStore {
         row.map(|(msg_id, seq, at)| ack_frame(&msg_id, conv_id, seq, at))
             .ok_or(ImError::NotFound)
     }
+
+    /// 服务端创建的群严格校验成员身份；未登记的旧会话保持兼容。
+    async fn ensure_group_member(&self, conv_id: &str, user_id: &str) -> Result<(), ImError> {
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_id FROM groups WHERE conv_id = $1")
+                .bind(conv_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        if owner.is_none() {
+            return Ok(());
+        }
+        let member: Option<String> = sqlx::query_scalar(
+            "SELECT user_id FROM conversation_members WHERE conv_id = $1 AND user_id = $2",
+        )
+        .bind(conv_id)
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        if member.is_none() {
+            return Err(ImError::Unauthorized);
+        }
+        Ok(())
+    }
 }
 
 fn is_unique_violation(err: &sqlx::Error) -> bool {
@@ -128,6 +161,12 @@ impl ServerStore for PgRedisStore {
     async fn on_join(&self, frame: Frame) -> Result<Frame, ImError> {
         if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
             return Ok(error_frame(ImError::invalid_argument("join").code()));
+        }
+        if let Err(err) = self
+            .ensure_group_member(&frame.conv_id, &frame.sender_id)
+            .await
+        {
+            return Ok(error_frame(err.code()));
         }
         sqlx::query(
             "INSERT INTO conversation_members (conv_id, user_id, join_seq)
@@ -155,6 +194,12 @@ impl ServerStore for PgRedisStore {
             ));
         }
 
+        if let Err(err) = self
+            .ensure_group_member(&frame.conv_id, &frame.sender_id)
+            .await
+        {
+            return Ok(error_frame(err.code()));
+        }
         let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
         let existing: Option<(i64, i64)> = sqlx::query_as(
             "SELECT seq, send_at FROM messages WHERE sender_id = $1 AND client_msg_id = $2",
@@ -253,6 +298,12 @@ impl ServerStore for PgRedisStore {
         if frame.conv_id.is_empty() {
             return Ok(error_frame(ImError::invalid_argument("conv_id").code()));
         }
+        if let Err(err) = self
+            .ensure_group_member(&frame.conv_id, &frame.sender_id)
+            .await
+        {
+            return Ok(error_frame(err.code()));
+        }
         let limit = frame.limit.max(0) as i64;
         let rows: Vec<(
             String,
@@ -329,6 +380,12 @@ impl ServerStore for PgRedisStore {
                 ImError::invalid_argument("receipt_kind").code(),
             ));
         }
+        if let Err(err) = self
+            .ensure_group_member(&frame.conv_id, &frame.sender_id)
+            .await
+        {
+            return Ok(error_frame(err.code()));
+        }
 
         sqlx::query(
             "INSERT INTO conversation_members (conv_id, user_id, join_seq)
@@ -362,6 +419,130 @@ impl ServerStore for PgRedisStore {
             msg_id: frame.msg_id,
             conv_id: frame.conv_id,
             seq: frame.seq,
+            ..Default::default()
+        })
+    }
+
+    async fn on_create_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        let title = frame.group_name.trim();
+        if title.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(
+                ImError::invalid_argument("create_group").code(),
+            ));
+        }
+        // conv_id 由服务端生成，避免客户端猜 ID 造成跨租户冲突。
+        let conv_id = format!("g_{}", Uuid::new_v4().simple());
+        let at = now_millis();
+        let mut members = std::collections::BTreeSet::new();
+        members.insert(frame.sender_id.clone());
+        for id in &frame.member_ids {
+            let trimmed = id.trim();
+            if !trimmed.is_empty() {
+                members.insert(trimmed.to_owned());
+            }
+        }
+
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        sqlx::query("INSERT INTO conversations (conv_id, max_seq, last_msg_at) VALUES ($1, 0, $2)")
+            .bind(&conv_id)
+            .bind(at)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        sqlx::query(
+            "INSERT INTO groups (conv_id, title, owner_id, created_at) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(&conv_id)
+        .bind(title)
+        .bind(&frame.sender_id)
+        .bind(at)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        for user_id in &members {
+            sqlx::query(
+                "INSERT INTO conversation_members (conv_id, user_id, join_seq)
+                 VALUES ($1, $2, 0)
+                 ON CONFLICT (conv_id, user_id) DO NOTHING",
+            )
+            .bind(&conv_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        }
+        tx.commit().await.map_err(|_| ImError::Storage)?;
+
+        Ok(Frame {
+            cmd: Cmd::CreateGroupAck as i32,
+            conv_id,
+            sender_id: frame.sender_id,
+            group_name: title.to_owned(),
+            member_ids: members.into_iter().collect(),
+            ..Default::default()
+        })
+    }
+
+    async fn on_invite_members(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(
+                ImError::invalid_argument("invite_members").code(),
+            ));
+        }
+        if let Err(err) = self
+            .ensure_group_member(&frame.conv_id, &frame.sender_id)
+            .await
+        {
+            return Ok(error_frame(err.code()));
+        }
+        for id in &frame.member_ids {
+            let trimmed = id.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            sqlx::query(
+                "INSERT INTO conversation_members (conv_id, user_id, join_seq)
+                 VALUES ($1, $2, 0)
+                 ON CONFLICT (conv_id, user_id) DO NOTHING",
+            )
+            .bind(&frame.conv_id)
+            .bind(trimmed)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        }
+        let members = self.conversation_members(&frame.conv_id).await?;
+        Ok(Frame {
+            cmd: Cmd::InviteMembersAck as i32,
+            conv_id: frame.conv_id,
+            member_ids: members,
+            ..Default::default()
+        })
+    }
+
+    async fn on_leave_group(&self, frame: Frame) -> Result<Frame, ImError> {
+        if frame.conv_id.is_empty() || frame.sender_id.is_empty() {
+            return Ok(error_frame(ImError::invalid_argument("leave_group").code()));
+        }
+        let owner: Option<String> =
+            sqlx::query_scalar("SELECT owner_id FROM groups WHERE conv_id = $1")
+                .bind(&frame.conv_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        if owner.as_deref() == Some(frame.sender_id.as_str()) {
+            return Ok(error_frame(ImError::Conflict.code()));
+        }
+        sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
+            .bind(&frame.conv_id)
+            .bind(&frame.sender_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        Ok(Frame {
+            cmd: Cmd::LeaveGroupAck as i32,
+            conv_id: frame.conv_id,
+            sender_id: frame.sender_id,
             ..Default::default()
         })
     }
@@ -500,9 +681,11 @@ impl ServerStore for PgRedisStore {
     }
 
     async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
-        let rows: Vec<(String, i64, i64)> = sqlx::query_as(
-            "SELECT conv_id, max_seq, last_msg_at FROM conversations \
-             ORDER BY last_msg_at DESC LIMIT 200",
+        let rows: Vec<(String, i64, i64, Option<String>)> = sqlx::query_as(
+            "SELECT c.conv_id, c.max_seq, c.last_msg_at, g.title
+               FROM conversations c
+               LEFT JOIN groups g ON g.conv_id = c.conv_id
+              ORDER BY c.last_msg_at DESC LIMIT 200",
         )
         .fetch_all(&self.pool)
         .await
@@ -510,20 +693,22 @@ impl ServerStore for PgRedisStore {
 
         Ok(rows
             .into_iter()
-            .map(|(conv_id, max_seq, last_msg_at)| Conversation {
-                conv_id: conv_id.clone(),
-                conv_key: conv_id.clone(),
-                kind: if conv_id.starts_with("g_") {
-                    ConversationKind::Group
-                } else {
-                    ConversationKind::Single
+            .map(
+                |(conv_id, max_seq, last_msg_at, group_title)| Conversation {
+                    conv_id: conv_id.clone(),
+                    conv_key: conv_id.clone(),
+                    kind: if conv_id.starts_with("g_") {
+                        ConversationKind::Group
+                    } else {
+                        ConversationKind::Single
+                    },
+                    title: group_title.unwrap_or_else(|| conv_id.clone()),
+                    max_seq,
+                    last_msg_at,
+                    join_seq: 0,
+                    unread: 0,
                 },
-                title: conv_id.clone(),
-                max_seq,
-                last_msg_at,
-                join_seq: 0,
-                unread: 0,
-            })
+            )
             .collect())
     }
 

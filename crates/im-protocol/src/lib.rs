@@ -23,6 +23,14 @@ pub enum Cmd {
     JoinAck = 11,
     PushMessage = 12,
     PushReceipt = 13,
+    CreateGroup = 14,
+    CreateGroupAck = 15,
+    InviteMembers = 16,
+    InviteMembersAck = 17,
+    LeaveGroup = 18,
+    LeaveGroupAck = 19,
+    ListUsers = 20,
+    ListUsersAck = 21,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -91,6 +99,15 @@ pub struct Frame {
     /// 回复引用；与普通消息正文分离，服务端只转发该 msg_id。
     #[prost(string, tag = "17")]
     pub reply_to_msg_id: String,
+    /// 建群/邀请时的成员列表；服务端只接受已登记的会话成员。
+    #[prost(string, repeated, tag = "18")]
+    pub member_ids: Vec<String>,
+    /// 群名称；仅建群/群信息帧使用。
+    #[prost(string, tag = "19")]
+    pub group_name: String,
+    /// 服务端已知用户列表，供建群时选择成员。
+    #[prost(string, repeated, tag = "20")]
+    pub users: Vec<String>,
 }
 
 pub fn encode(frame: &Frame) -> Result<Vec<u8>, ImError> {
@@ -268,6 +285,24 @@ mod tests {
         assert_eq!(decoded.target_conn_id, "conn-7");
         assert!(decoded.silent);
         assert_eq!(decoded.messages[0].msg_id, "m1");
+    }
+
+    #[test]
+    fn group_frames_carry_members_and_name() {
+        let frame = Frame {
+            cmd: Cmd::CreateGroup as i32,
+            sender_id: "teacher_1".into(),
+            group_name: "三年级教研组".into(),
+            member_ids: vec!["teacher_1".into(), "student_9".into()],
+            users: vec!["teacher_1".into(), "student_9".into()],
+            ..Default::default()
+        };
+        let decoded = decode(&encode(&frame).unwrap()).unwrap();
+        assert_eq!(frame_cmd(&decoded), Cmd::CreateGroup);
+        assert_eq!(decoded.group_name, "三年级教研组");
+        assert_eq!(decoded.member_ids, frame.member_ids);
+        assert_eq!(decoded.users, frame.users);
+        assert_eq!(Cmd::try_from(21).unwrap(), Cmd::ListUsersAck);
     }
 
     #[test]

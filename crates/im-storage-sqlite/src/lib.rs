@@ -69,6 +69,12 @@ impl SqliteMessageStore {
               PRIMARY KEY (msg_id, user_id)
             );
             CREATE INDEX IF NOT EXISTS idx_receipts_conv ON receipts (conv_id);
+
+            CREATE TABLE IF NOT EXISTS conversation_members (
+              conv_id  TEXT NOT NULL REFERENCES conversations(conv_id),
+              user_id  TEXT NOT NULL,
+              PRIMARY KEY (conv_id, user_id)
+            );
             ",
         )
         .map_err(map_storage)?;
@@ -495,6 +501,72 @@ impl MessageStore for SqliteMessageStore {
         rows.collect::<rusqlite::Result<Vec<_>>>()
             .map_err(map_storage)
     }
+
+    fn replace_conversation_members(
+        &self,
+        conv_id: &str,
+        members: &[String],
+    ) -> Result<(), ImError> {
+        let mut conn = self.conn.lock().map_err(|_| ImError::Storage)?;
+        let tx = conn.transaction().map_err(map_storage)?;
+        tx.execute(
+            "DELETE FROM conversation_members WHERE conv_id = ?1",
+            params![conv_id],
+        )
+        .map_err(map_storage)?;
+        for user_id in members {
+            tx.execute(
+                "INSERT OR IGNORE INTO conversation_members (conv_id, user_id) VALUES (?1, ?2)",
+                params![conv_id, user_id],
+            )
+            .map_err(map_storage)?;
+        }
+        tx.commit().map_err(map_storage)
+    }
+
+    fn conversation_members(&self, conv_id: &str) -> Result<Vec<String>, ImError> {
+        let conn = self.conn.lock().map_err(|_| ImError::Storage)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id FROM conversation_members
+                  WHERE conv_id = ?1 ORDER BY user_id ASC",
+            )
+            .map_err(map_storage)?;
+        let rows = stmt
+            .query_map(params![conv_id], |row| row.get::<_, String>(0))
+            .map_err(map_storage)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_storage)
+    }
+
+    fn list_known_users(&self) -> Result<Vec<String>, ImError> {
+        let conn = self.conn.lock().map_err(|_| ImError::Storage)?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT user_id FROM conversation_members
+                 UNION SELECT sender_id FROM messages
+                 UNION SELECT substr(conv_key, 3, instr(substr(conv_key, 3), '_') - 1)
+                   FROM conversations WHERE kind = 1
+                 UNION SELECT substr(conv_key, 3 + instr(substr(conv_key, 3), '_'))
+                   FROM conversations WHERE kind = 1
+                 ORDER BY 1",
+            )
+            .map_err(map_storage)?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(map_storage)?;
+        let mut users: Vec<String> = rows
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .map_err(map_storage)?
+            .into_iter()
+            .filter(|id| !id.is_empty())
+            .collect();
+        if !users.contains(&"teacher_1".to_owned()) {
+            users.push("teacher_1".to_owned());
+            users.sort();
+        }
+        Ok(users)
+    }
 }
 
 #[cfg(test)]
@@ -617,5 +689,28 @@ mod tests {
         assert_eq!(receipts.len(), 1);
         assert_eq!(receipts[0].kind, ReceiptKind::Confirmed);
         assert_eq!(receipts[0].at, 20);
+    }
+
+    #[test]
+    fn conversation_members_are_persisted_and_replaceable() {
+        let db = store();
+        let id = "g_grade3";
+        db.ensure_conversation(&conv(id)).unwrap();
+        db.replace_conversation_members(id, &["teacher_1".into(), "student_9".into()])
+            .unwrap();
+        assert_eq!(
+            db.conversation_members(id).unwrap(),
+            vec!["student_9".to_owned(), "teacher_1".to_owned()]
+        );
+        db.replace_conversation_members(id, &["teacher_1".into(), "student_8".into()])
+            .unwrap();
+        assert_eq!(
+            db.conversation_members(id).unwrap(),
+            vec!["student_8".to_owned(), "teacher_1".to_owned()]
+        );
+        assert!(db
+            .list_known_users()
+            .unwrap()
+            .contains(&"student_8".to_owned()));
     }
 }

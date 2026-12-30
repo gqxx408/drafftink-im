@@ -5,6 +5,7 @@ import type {
   Conversation,
   FileCardView,
   ForwardItem,
+  GroupInfo,
   MessageBatchEvent,
   MessageView,
   WhiteboardCardView,
@@ -27,6 +28,26 @@ export function bootstrap(): Promise<BootstrapDto> {
 
 export function listConversations(): Promise<Conversation[]> {
   return invoke<Conversation[]>('list_conversations')
+}
+
+export function createGroup(title: string, memberIds: string[]): Promise<GroupInfo> {
+  return invoke<GroupInfo>('create_group', { title, memberIds })
+}
+
+export function inviteMembers(convId: string, memberIds: string[]): Promise<string[]> {
+  return invoke<string[]>('invite_members', { convId, memberIds })
+}
+
+export function leaveGroup(convId: string): Promise<void> {
+  return invoke<void>('leave_group', { convId })
+}
+
+export function groupMembers(convId: string): Promise<string[]> {
+  return invoke<string[]>('group_members', { convId })
+}
+
+export function listUsers(): Promise<string[]> {
+  return invoke<string[]>('list_users')
 }
 
 export function listMessages(convId: string, limit = 200): Promise<MessageView[]> {

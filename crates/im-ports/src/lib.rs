@@ -376,6 +376,51 @@ pub trait MessageStore: Send + Sync {
 
     fn add_receipt(&self, receipt: &Receipt) -> Result<(), ImError>;
     fn list_receipts(&self, conv_id: &str) -> Result<Vec<Receipt>, ImError>;
+
+    /// 群成员快照（服务端权威结果回写本地缓存，用于离线展示与 @ 候选）。
+    fn replace_conversation_members(
+        &self,
+        conv_id: &str,
+        members: &[UserId],
+    ) -> Result<(), ImError>;
+    fn conversation_members(&self, conv_id: &str) -> Result<Vec<UserId>, ImError>;
+    fn list_known_users(&self) -> Result<Vec<UserId>, ImError>;
+}
+
+/// 群管理结果：conv_id 由服务端生成，避免客户端自行猜 ID 造成冲突。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct GroupInfo {
+    pub conv_id: ConvId,
+    pub title: String,
+    pub owner_id: UserId,
+    pub members: Vec<UserId>,
+}
+
+/// 群管理端口；由 WSS 传输实现，离线演示时由 im-core 本地兜底。
+pub trait GroupAdmin: Send + Sync {
+    fn create_group(&self, title: &str, member_ids: &[UserId]) -> Result<GroupInfo, ImError>;
+    fn invite_members(&self, conv_id: &str, member_ids: &[UserId]) -> Result<Vec<UserId>, ImError>;
+    fn leave_group(&self, conv_id: &str) -> Result<(), ImError>;
+    fn list_users(&self) -> Result<Vec<UserId>, ImError>;
+}
+
+impl<T: GroupAdmin + ?Sized> GroupAdmin for Arc<T> {
+    fn create_group(&self, title: &str, member_ids: &[UserId]) -> Result<GroupInfo, ImError> {
+        (**self).create_group(title, member_ids)
+    }
+
+    fn invite_members(&self, conv_id: &str, member_ids: &[UserId]) -> Result<Vec<UserId>, ImError> {
+        (**self).invite_members(conv_id, member_ids)
+    }
+
+    fn leave_group(&self, conv_id: &str) -> Result<(), ImError> {
+        (**self).leave_group(conv_id)
+    }
+
+    fn list_users(&self) -> Result<Vec<UserId>, ImError> {
+        (**self).list_users()
+    }
 }
 
 /// 传输端口。MVP 有 loopback 实现，WSS 实现后续接入；core 不感知差异。

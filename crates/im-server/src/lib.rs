@@ -212,6 +212,22 @@ async fn handle_connection(
                                     Err(err) => send_frame(error_frame(err.code())),
                                 }
                             }
+                            Cmd::CreateGroup => match state.on_create_group(frame).await {
+                                Ok(response) => send_frame(response),
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
+                            Cmd::InviteMembers => match state.on_invite_members(frame).await {
+                                Ok(response) => send_frame(response),
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
+                            Cmd::LeaveGroup => match state.on_leave_group(frame).await {
+                                Ok(response) => send_frame(response),
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
+                            Cmd::ListUsers => match state.on_list_users(frame).await {
+                                Ok(response) => send_frame(response),
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
                             _ => {}
                         }
                     }

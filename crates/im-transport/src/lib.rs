@@ -12,7 +12,10 @@ use std::{
 
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
-use im_ports::{Ack, Cipher, ConvId, ImError, Message, MessageStatus, ReceiptKind, Seq, Transport};
+use im_ports::{
+    Ack, Cipher, ConvId, GroupAdmin, GroupInfo, ImError, Message, MessageStatus, ReceiptKind, Seq,
+    Transport, UserId,
+};
 use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
 use rustls::{
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
@@ -281,6 +284,61 @@ impl WsTransport {
         resp_rx
             .recv_timeout(Duration::from_secs(10))
             .map_err(|_| ImError::Transport)?
+    }
+}
+
+impl GroupAdmin for WsTransport {
+    fn create_group(&self, title: &str, member_ids: &[UserId]) -> Result<GroupInfo, ImError> {
+        let frame = Frame {
+            cmd: Cmd::CreateGroup as i32,
+            group_name: title.to_owned(),
+            member_ids: member_ids.to_vec(),
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::CreateGroupAck)?;
+        if response.conv_id.is_empty() {
+            return Err(ImError::Transport);
+        }
+        Ok(GroupInfo {
+            conv_id: response.conv_id,
+            title: if response.group_name.is_empty() {
+                title.to_owned()
+            } else {
+                response.group_name
+            },
+            owner_id: response.sender_id,
+            members: response.member_ids,
+        })
+    }
+
+    fn invite_members(&self, conv_id: &str, member_ids: &[UserId]) -> Result<Vec<UserId>, ImError> {
+        let frame = Frame {
+            cmd: Cmd::InviteMembers as i32,
+            conv_id: conv_id.to_owned(),
+            member_ids: member_ids.to_vec(),
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::InviteMembersAck)?;
+        Ok(response.member_ids)
+    }
+
+    fn leave_group(&self, conv_id: &str) -> Result<(), ImError> {
+        let frame = Frame {
+            cmd: Cmd::LeaveGroup as i32,
+            conv_id: conv_id.to_owned(),
+            ..Default::default()
+        };
+        self.rpc(frame, Cmd::LeaveGroupAck)?;
+        Ok(())
+    }
+
+    fn list_users(&self) -> Result<Vec<UserId>, ImError> {
+        let frame = Frame {
+            cmd: Cmd::ListUsers as i32,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::ListUsersAck)?;
+        Ok(response.users)
     }
 }
 

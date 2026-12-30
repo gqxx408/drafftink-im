@@ -6,12 +6,13 @@
   许可：本文件作为组合作品的一部分遵循 AGPLv3；原 Apache-2.0 声明见 THIRD_PARTY_NOTICES.md。
 -->
 <script setup lang="ts">
-import { computed, nextTick, onUnmounted, ref } from 'vue'
+import { computed, nextTick, onUnmounted, ref, watch } from 'vue'
 import { NButton, NModal, NPopover, NVirtualList } from 'naive-ui'
 import { useImStore } from '../stores/im'
 import type { ForwardItem, ForwardView, MessageView } from '../types'
 import MessageBubble from './MessageBubble.vue'
 import EmojiPanel from './EmojiPanel.vue'
+import GroupDialog from './GroupDialog.vue'
 
 const store = useImStore()
 const draft = ref('')
@@ -124,6 +125,19 @@ const title = computed(() => store.activeConversation?.title ?? '请选择会话
 const kindLabel = computed(() =>
   store.activeConversation?.kind === 'group' ? '教研组 · 工作通知' : '家校通知 · 单线私聊',
 )
+const isGroup = computed(() => store.activeConversation?.kind === 'group')
+const memberCount = computed(
+  () => store.groupMembersByConv[store.activeConvId]?.length ?? 0,
+)
+const inviteVisible = ref(false)
+
+watch(
+  () => store.activeConvId,
+  (id) => {
+    if (id && isGroup.value) void store.loadGroupMembers(id)
+  },
+  { immediate: true },
+)
 
 function submit() {
   if (!draft.value.trim()) return
@@ -221,7 +235,8 @@ function onKeydown(event: KeyboardEvent) {
       <div class="chat-heading">
         <div class="chat-title">{{ title }}</div>
         <div class="chat-subtitle">
-          {{ kindLabel }} · {{ store.demoMode ? '离线演示' : 'WSS 已连接' }}
+          {{ kindLabel }} · {{ isGroup && memberCount ? `${memberCount} 人 · ` : ''
+          }}{{ store.demoMode ? '离线演示' : 'WSS 已连接' }}
         </div>
         <div class="search-row">
           <input
@@ -234,6 +249,17 @@ function onKeydown(event: KeyboardEvent) {
         </div>
       </div>
       <div class="chat-actions">
+        <NButton v-if="isGroup" size="small" secondary @click="inviteVisible = true">
+          邀请成员
+        </NButton>
+        <NButton
+          v-if="isGroup"
+          size="small"
+          secondary
+          @click="store.leaveGroup(store.activeConvId)"
+        >
+          退群
+        </NButton>
         <NButton
           size="small"
           secondary
@@ -427,6 +453,13 @@ function onKeydown(event: KeyboardEvent) {
         </div>
       </template>
     </NModal>
+
+    <GroupDialog
+      v-if="inviteVisible"
+      mode="invite"
+      :conv-id="store.activeConvId"
+      @close="inviteVisible = false"
+    />
   </section>
 </template>
 

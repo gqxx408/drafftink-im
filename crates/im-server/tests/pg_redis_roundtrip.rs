@@ -12,7 +12,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use im_ports::{Message, MessageStatus, ReceiptKind, Transport};
+use im_ports::{GroupAdmin, ImError, Message, MessageStatus, ReceiptKind, Transport};
 use im_server::{serve, PgRedisStore, ServerState};
 use im_transport::WsTransport;
 use tokio::net::TcpListener;
@@ -112,4 +112,89 @@ fn pg_redis_wss_send_pull_receipt_and_route() {
     })
     .join()
     .unwrap();
+}
+
+#[test]
+fn pg_redis_wss_group_create_invite_and_membership() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!("[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run group test");
+        return;
+    };
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let db_for_server = database_url.clone();
+    let rd_for_server = redis_url.clone();
+
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let store = Arc::new(
+                PgRedisStore::connect(&db_for_server, &rd_for_server)
+                    .await
+                    .expect("connect PG/Redis"),
+            );
+            let listener = TcpListener::from_std(listener).unwrap();
+            serve(listener, ServerState::new(store)).await.unwrap();
+        });
+    });
+
+    let owner = WsTransport::connect(format!("wss://{addr}"), "g_owner", "dev-g-owner").unwrap();
+    let member = WsTransport::connect(format!("wss://{addr}"), "g_member", "dev-g-member").unwrap();
+    let stranger =
+        WsTransport::connect(format!("wss://{addr}"), "g_stranger", "dev-g-stranger").unwrap();
+
+    let suffix = unique_suffix();
+    let info = owner
+        .create_group("三年级教研组", &["g_member".into()])
+        .unwrap();
+    assert_eq!(info.title, "三年级教研组");
+    assert_eq!(info.owner_id, "g_owner");
+    assert!(info.conv_id.starts_with("g_"));
+    assert_eq!(
+        info.members,
+        vec!["g_member".to_owned(), "g_owner".to_owned()]
+    );
+
+    let msg = Message {
+        msg_id: format!("grp-msg-{suffix}"),
+        conv_id: info.conv_id.clone(),
+        seq: 0,
+        sender_id: "g_owner".into(),
+        client_msg_id: format!("grp-client-{suffix}"),
+        msg_type: 1,
+        content: vec![1, 2, 3],
+        status: MessageStatus::Sending,
+        send_at: 2026,
+        reply_to: None,
+    };
+    assert_eq!(owner.send_message(&msg).unwrap().seq, 1);
+    assert_eq!(member.pull(&info.conv_id, 0, 10).unwrap().len(), 1);
+    assert_eq!(
+        stranger.pull(&info.conv_id, 0, 10).unwrap_err(),
+        ImError::Unauthorized
+    );
+
+    let members = owner
+        .invite_members(&info.conv_id, &["g_stranger".into()])
+        .unwrap();
+    assert_eq!(members.len(), 3);
+    assert_eq!(stranger.pull(&info.conv_id, 0, 10).unwrap().len(), 1);
+
+    assert_eq!(
+        owner.leave_group(&info.conv_id).unwrap_err(),
+        ImError::Conflict
+    );
+    member.leave_group(&info.conv_id).unwrap();
+    assert_eq!(
+        member.pull(&info.conv_id, 0, 10).unwrap_err(),
+        ImError::Unauthorized
+    );
 }

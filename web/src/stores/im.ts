@@ -32,6 +32,8 @@ export const useImStore = defineStore('im', () => {
   const conversations = ref<Conversation[]>([])
   const activeConvId = ref('')
   const messagesByConv = ref<Record<string, MessageView[]>>({})
+  const users = ref<string[]>([])
+  const groupMembersByConv = ref<Record<string, string[]>>({})
   const loading = ref(false)
   const busy = ref(false)
   const error = ref('')
@@ -43,7 +45,7 @@ export const useImStore = defineStore('im', () => {
   )
   const messages = computed(() => messagesByConv.value[activeConvId.value] ?? [])
   const mentionCandidates = computed(() => {
-    const ids = new Set<string>()
+    const ids = new Set<string>(users.value)
     for (const list of Object.values(messagesByConv.value)) {
       for (const message of list) ids.add(message.senderId)
     }
@@ -103,6 +105,7 @@ export const useImStore = defineStore('im', () => {
         [boot.activeConvId]: sortMessages(boot.messages),
       }
       await markRead(boot.activeConvId)
+      await refreshUsers()
     } catch (err) {
       error.value = errorText(err)
     } finally {
@@ -120,6 +123,9 @@ export const useImStore = defineStore('im', () => {
         await reloadMessages(convId)
       }
       await markRead(convId)
+      if (conversations.value.find((c) => c.convId === convId)?.kind === 'group') {
+        await loadGroupMembers(convId)
+      }
     } catch (err) {
       error.value = errorText(err)
     }
@@ -272,6 +278,77 @@ export const useImStore = defineStore('im', () => {
     }
   }
 
+  async function refreshUsers() {
+    try {
+      users.value = await api.listUsers()
+    } catch (err) {
+      error.value = errorText(err)
+    }
+  }
+
+  async function loadGroupMembers(convId: string) {
+    try {
+      groupMembersByConv.value = {
+        ...groupMembersByConv.value,
+        [convId]: await api.groupMembers(convId),
+      }
+    } catch (err) {
+      error.value = errorText(err)
+    }
+  }
+
+  async function createGroup(title: string, memberIds: string[]) {
+    if (busy.value) return null
+    busy.value = true
+    error.value = ''
+    try {
+      const info = await api.createGroup(title, memberIds)
+      groupMembersByConv.value = {
+        ...groupMembersByConv.value,
+        [info.convId]: info.members,
+      }
+      applyConversations(await api.listConversations())
+      activeConvId.value = info.convId
+      messagesByConv.value = { ...messagesByConv.value, [info.convId]: [] }
+      await refreshUsers()
+      return info
+    } catch (err) {
+      error.value = errorText(err)
+      return null
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function inviteMembers(convId: string, memberIds: string[]) {
+    if (busy.value) return false
+    busy.value = true
+    error.value = ''
+    try {
+      const members = await api.inviteMembers(convId, memberIds)
+      groupMembersByConv.value = { ...groupMembersByConv.value, [convId]: members }
+      await refreshUsers()
+      return true
+    } catch (err) {
+      error.value = errorText(err)
+      return false
+    } finally {
+      busy.value = false
+    }
+  }
+
+  async function leaveGroup(convId: string) {
+    try {
+      await api.leaveGroup(convId)
+      applyConversations(await api.listConversations())
+      if (activeConvId.value === convId) {
+        activeConvId.value = conversations.value[0]?.convId ?? ''
+      }
+    } catch (err) {
+      error.value = errorText(err)
+    }
+  }
+
   function setReply(message: MessageView | null) {
     replyingTo.value = message
   }
@@ -300,6 +377,8 @@ export const useImStore = defineStore('im', () => {
     conversations,
     activeConvId,
     messagesByConv,
+    users,
+    groupMembersByConv,
     loading,
     busy,
     error,
@@ -322,6 +401,11 @@ export const useImStore = defineStore('im', () => {
     recall,
     confirm,
     demoReply,
+    refreshUsers,
+    loadGroupMembers,
+    createGroup,
+    inviteMembers,
+    leaveGroup,
     startListeners,
     stopListeners,
   }

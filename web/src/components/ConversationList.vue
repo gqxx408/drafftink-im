@@ -10,9 +10,11 @@
 import { computed, ref } from 'vue'
 import { useImStore } from '../stores/im'
 import type { Conversation } from '../types'
+import GroupDialog from './GroupDialog.vue'
 
 const store = useImStore()
 const search = ref('')
+const createVisible = ref(false)
 
 const keyword = computed(() => search.value.trim())
 const visibleConversations = computed(() => {
@@ -55,9 +57,19 @@ function avatarText(conv: Conversation): string {
   <section class="conversation-section">
     <div class="section-title">
       <span>会话</span>
-      <span class="section-count">
-        {{ keyword ? `${visibleConversations.length}/${store.conversations.length}` : store.conversations.length }}
-      </span>
+      <div class="section-right">
+        <span class="section-count">
+          {{ keyword ? `${visibleConversations.length}/${store.conversations.length}` : store.conversations.length }}
+        </span>
+        <button
+          type="button"
+          class="new-group-btn"
+          title="新建群聊"
+          @click="createVisible = true"
+        >
+          + 建群
+        </button>
+      </div>
     </div>
 
     <input
@@ -97,10 +109,34 @@ function avatarText(conv: Conversation): string {
         </span>
       </button>
     </div>
+
+    <GroupDialog v-if="createVisible" mode="create" @close="createVisible = false" />
   </section>
 </template>
 
 <style scoped>
+.section-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.new-group-btn {
+  padding: 3px 9px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--accent);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: 180ms cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.new-group-btn:hover {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
 .conv-search {
   flex: none;
   margin: 0 14px 8px;

@@ -10,6 +10,9 @@
 /web/node_modules
 /web/dist
 
+# CI / 本地容器构建时拉取的 path 依赖临时副本（不提交）
+/.ci-contracts/
+
 # 图标生成过程的草稿产物（正式图标在 apps/desktop-tauri/icons/）
 /generated-images/
 
