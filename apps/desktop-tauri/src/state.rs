@@ -36,16 +36,19 @@ impl AppState {
         }
     }
 
-    /// 按会话密钥解密字节；回退顺序与消息正文一致。
+    /// 按会话密钥版本解密字节；回退顺序与消息正文一致。
     pub fn decrypt_bytes(&self, conv_id: &str, data: &[u8]) -> Result<Vec<u8>, im_ports::ImError> {
-        let conversation_key = self
-            .key_store
-            .as_ref()
-            .and_then(|ks| ks.key_for(conv_id).ok().flatten());
-        if let Some(key) = conversation_key.as_ref() {
-            if let Ok(plain) = self.cipher.decrypt_with_key(key, data) {
-                return Ok(plain);
+        if let Some(store) = self.key_store.as_ref() {
+            let versions = store.keys_for(conv_id)?;
+            for key in &versions {
+                if let Ok(plain) = self.cipher.decrypt_with_key(key, data) {
+                    return Ok(plain);
+                }
             }
+            if versions.is_empty() {
+                return self.cipher.decrypt(data);
+            }
+            return Err(im_ports::ImError::Crypto);
         }
         self.cipher.decrypt(data)
     }

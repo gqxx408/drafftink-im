@@ -397,20 +397,30 @@ async fn handle_connection(
                                 }
                                 Err(err) => send_frame(error_frame(err.code())),
                             },
-                            Cmd::InviteMembers => {
-                                let invited = frame.member_ids.clone();
-                                match state.on_invite_members(frame).await {
+                            Cmd::InviteMembers => match state.on_invite_members(frame).await {
+                                Ok(response) => {
+                                    // 邀请会轮换密钥：通知全体成员（新成员发现会话，老成员 KeySync 新密钥）。
+                                    let members = response.member_ids.clone();
+                                    send_frame(response);
+                                    let _ = state.fanout_conversations(&members).await;
+                                }
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
+                            Cmd::LeaveGroup => {
+                                let conv_id = frame.conv_id.clone();
+                                match state.on_leave_group(frame).await {
                                     Ok(response) => {
                                         send_frame(response);
-                                        let _ = state.fanout_conversations(&invited).await;
+                                        // 退出会轮换密钥：通知剩余成员 KeySync 新密钥。
+                                        if let Ok(members) =
+                                            state.store().conversation_members(&conv_id).await
+                                        {
+                                            let _ = state.fanout_conversations(&members).await;
+                                        }
                                     }
                                     Err(err) => send_frame(error_frame(err.code())),
                                 }
                             }
-                            Cmd::LeaveGroup => match state.on_leave_group(frame).await {
-                                Ok(response) => send_frame(response),
-                                Err(err) => send_frame(error_frame(err.code())),
-                            },
                             Cmd::ListUsers => match state.on_list_users(frame).await {
                                 Ok(response) => send_frame(response),
                                 Err(err) => send_frame(error_frame(err.code())),
@@ -480,8 +490,10 @@ struct LoginResponse {
 #[derive(serde::Serialize)]
 struct KeyEntry {
     conv_id: String,
+    epoch: i64,
     /// hex 编码的 32 字节会话密钥；仅经 TLS 下发给会话成员。
     key: String,
+    is_current: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -539,7 +551,9 @@ fn keys_frame(keys: &[im_ports::SessionKey]) -> Frame {
             .iter()
             .map(|entry| KeyEntry {
                 conv_id: entry.conv_id.clone(),
+                epoch: entry.epoch,
                 key: hex::encode(&entry.key),
+                is_current: entry.is_current,
             })
             .collect(),
     };

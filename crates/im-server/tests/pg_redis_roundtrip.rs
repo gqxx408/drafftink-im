@@ -226,6 +226,21 @@ fn pg_redis_wss_group_create_invite_and_membership() {
         .invite_members(&info.conv_id, &["g_stranger".into()])
         .unwrap();
     assert_eq!(members.len(), 3);
+    // 新成员 join_seq = 当前 max_seq=1，看不到入群前历史（seq=1）。
+    assert!(stranger.pull(&info.conv_id, 0, 10).unwrap().is_empty());
+    let msg2 = Message {
+        msg_id: format!("grp-msg-2-{suffix}"),
+        conv_id: info.conv_id.clone(),
+        seq: 0,
+        sender_id: "g_owner".into(),
+        client_msg_id: format!("grp-client-2-{suffix}"),
+        msg_type: 1,
+        content: vec![4, 5, 6],
+        status: MessageStatus::Sending,
+        send_at: 2027,
+        reply_to: None,
+    };
+    assert_eq!(owner.send_message(&msg2).unwrap().seq, 2);
     assert_eq!(stranger.pull(&info.conv_id, 0, 10).unwrap().len(), 1);
 
     assert_eq!(
@@ -665,4 +680,153 @@ fn pg_redis_wss_conversation_catalog_and_invite_push() {
         .unwrap()
         .key;
     assert_eq!(alice_key, bob_key);
+}
+
+/// 端到端验证 join_seq 历史过滤与成员变更密钥轮换：
+/// 新成员看不到入群前历史且拿不到旧密钥；成员退出后旧密钥失效。
+#[test]
+fn pg_redis_wss_join_seq_and_key_rotation() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!("[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run rotation test");
+        return;
+    };
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
+    let db_for_server = database_url.clone();
+    let rd_for_server = redis_url.clone();
+
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let store = Arc::new(
+                PgRedisStore::connect(&db_for_server, &rd_for_server)
+                    .await
+                    .expect("connect PG/Redis"),
+            );
+            let listener = TcpListener::from_std(listener).unwrap();
+            serve_with_config(listener, ServerState::new(store), server_config)
+                .await
+                .unwrap();
+        });
+    });
+
+    let suffix = unique_suffix();
+    let connect = |user: &str, device: &str| {
+        WsTransport::connect_with_options(format!("wss://{addr}"), user, device, None, tls.clone())
+            .unwrap()
+    };
+    let alice = connect("rot_alice", "dev-rot-a");
+    let bob = connect("rot_bob", "dev-rot-b");
+    let cipher = im_crypto::Aes256GcmCipher::new(im_crypto::Aes256GcmCipher::generate_key());
+
+    let info = alice.create_group("轮换测试群", &[] as &[String]).unwrap();
+    let conv_id = info.conv_id;
+    let owner_keys = alice.fetch_session_keys().unwrap();
+    let epoch1 = owner_keys
+        .iter()
+        .find(|entry| entry.conv_id == conv_id)
+        .expect("epoch 1 key")
+        .clone();
+    assert_eq!(epoch1.epoch, 1);
+    assert!(epoch1.is_current);
+
+    // 入群前消息 seq=1，用 epoch=1 密钥加密。
+    let msg1 = Message {
+        msg_id: format!("rot-msg-1-{suffix}"),
+        conv_id: conv_id.clone(),
+        seq: 0,
+        sender_id: "rot_alice".into(),
+        client_msg_id: format!("rot-c1-{suffix}"),
+        msg_type: 1,
+        content: cipher
+            .encrypt_with_key(&epoch1.key, "入群前秘密".as_bytes())
+            .unwrap(),
+        status: MessageStatus::Sending,
+        send_at: 100,
+        reply_to: None,
+    };
+    assert_eq!(alice.send_message(&msg1).unwrap().seq, 1);
+
+    // 邀请 bob：join_seq=1，密钥轮换为 epoch=2。
+    alice.invite_members(&conv_id, &["rot_bob".into()]).unwrap();
+
+    // bob 拉不到入群前历史，且拿不到 epoch=1 密钥。
+    assert!(bob.pull(&conv_id, 0, 10).unwrap().is_empty());
+    let bob_keys = bob.fetch_session_keys().unwrap();
+    let bob_key = bob_keys
+        .iter()
+        .find(|entry| entry.conv_id == conv_id)
+        .expect("epoch 2 key for bob");
+    assert_eq!(bob_key.epoch, 2);
+    assert!(bob_key.is_current);
+    assert_ne!(bob_key.key, epoch1.key);
+
+    // alice 同时保留 epoch=1（历史）与 epoch=2（当前）。
+    let alice_keys = alice.fetch_session_keys().unwrap();
+    let alice_epoch1 = alice_keys
+        .iter()
+        .find(|e| e.conv_id == conv_id && e.epoch == 1)
+        .unwrap();
+    let alice_epoch2 = alice_keys
+        .iter()
+        .find(|e| e.conv_id == conv_id && e.epoch == 2)
+        .unwrap();
+    assert!(!alice_epoch1.is_current);
+    assert!(alice_epoch2.is_current);
+    assert_eq!(alice_epoch2.key, bob_key.key);
+    assert_ne!(alice_epoch1.key, alice_epoch2.key);
+
+    // 入群后消息 seq=2 用 epoch=2 加密，bob 可读且可解密。
+    let msg2 = Message {
+        msg_id: format!("rot-msg-2-{suffix}"),
+        conv_id: conv_id.clone(),
+        seq: 0,
+        sender_id: "rot_alice".into(),
+        client_msg_id: format!("rot-c2-{suffix}"),
+        msg_type: 1,
+        content: cipher
+            .encrypt_with_key(&alice_epoch2.key, "入群后通知".as_bytes())
+            .unwrap(),
+        status: MessageStatus::Sending,
+        send_at: 200,
+        reply_to: None,
+    };
+    assert_eq!(alice.send_message(&msg2).unwrap().seq, 2);
+    let pulled = bob.pull(&conv_id, 0, 10).unwrap();
+    assert_eq!(pulled.len(), 1);
+    assert_eq!(pulled[0].seq, 2);
+    assert_eq!(
+        cipher
+            .decrypt_with_key(&bob_key.key, &pulled[0].content)
+            .unwrap(),
+        "入群后通知".as_bytes()
+    );
+
+    // bob 退群：轮换为 epoch=3；bob 不再有密钥，也无法拉取。
+    bob.leave_group(&conv_id).unwrap();
+    assert!(!bob
+        .fetch_session_keys()
+        .unwrap()
+        .iter()
+        .any(|entry| entry.conv_id == conv_id));
+    assert_eq!(
+        bob.pull(&conv_id, 0, 10).unwrap_err(),
+        ImError::Unauthorized
+    );
+    let alice_keys_after = alice.fetch_session_keys().unwrap();
+    let epoch3 = alice_keys_after
+        .iter()
+        .find(|e| e.conv_id == conv_id && e.is_current)
+        .expect("epoch 3 current");
+    assert_eq!(epoch3.epoch, 3);
+    assert_ne!(epoch3.key, alice_epoch2.key);
 }

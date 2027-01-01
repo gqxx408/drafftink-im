@@ -140,7 +140,8 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 
 - **TLS**：服务端优先使用 `IM_TLS_CERT_PEM`/`IM_TLS_KEY_PEM`（校内 CA 签发）；未配置时生成一次性自签 CA + 叶子证书（SAN: `localhost` / `127.0.0.1` / `::1`）。客户端默认严格校验：信任 webpki 公共根，或 `IM_TLS_CA_CERT` / 数据目录 `tls-ca.pem` 指定的 CA，可选 `IM_TLS_CERT_SHA256` 叶子指纹固定；仅 `IM_TLS_INSECURE=1` 显式关闭。
 - **身份**：`IM_AUTH_SECRET` 强制登录后，口令（PBKDF2-HMAC-SHA256）换 HMAC 令牌，握手绑定连接身份，业务帧不能冒充。
-- **消息机密性**：服务端按会话成员下发 32 字节会话密钥（`conversation_keys`），客户端按会话密钥 AES-256-GCM 加解密，密钥以设备 KEK 加密存 `im.keys.sqlite3`；附件/语音字节同样先加密再上传。
+- **消息机密性**：服务端按会话成员下发 32 字节会话密钥（`conversation_keys`，按 `epoch` 多版本），客户端按会话密钥 AES-256-GCM 加解密，密钥以设备 KEK 加密存 `im.keys.sqlite3`；附件/语音字节同样先加密再上传。`KeySync` 仅下发成员 `join_seq` 可见范围内的版本（当前密钥 + 入群后退役的旧版本用于解在途消息），缺密钥时拒绝发送而非静默降级。
+- **成员变更与历史隔离**：`conversation_members.join_seq` 记录新成员加入时的会话 `max_seq`，`Pull` 只返回 `seq > join_seq` 的消息；邀请新成员或成员退出时事务内轮换会话密钥并推送 `PushConversations` 通知剩余成员 `KeySync`，使新成员解不开入群前历史、退出者解不开后续消息。
 - **对象存储**：S3 凭据只在服务端；客户端仅申请 300 秒预签名 URL（`ObjectGrant`），按会话前缀与成员关系授权，转发以 `refer` 显式登记。
 
 ### Tauri 命令（`apps/desktop-tauri`）

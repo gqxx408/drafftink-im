@@ -54,8 +54,10 @@ struct KeySyncPayload {
 #[derive(serde::Deserialize)]
 struct KeyEntry {
     conv_id: String,
+    epoch: i64,
     /// 32 字节会话密钥的 hex 编码；仅经 TLS 传输，不落日志。
     key: String,
+    is_current: bool,
 }
 
 #[derive(serde::Serialize)]
@@ -319,7 +321,9 @@ impl WsTransport {
                 }
                 Ok(SessionKey {
                     conv_id: entry.conv_id,
+                    epoch: entry.epoch,
                     key,
+                    is_current: entry.is_current,
                 })
             })
             .collect()

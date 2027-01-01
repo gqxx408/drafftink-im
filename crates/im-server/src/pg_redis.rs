@@ -12,7 +12,7 @@ use im_ports::{
 };
 use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
 use redis::Client;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::auth;
@@ -76,10 +76,30 @@ CREATE TABLE IF NOT EXISTS users (
 );
 
 CREATE TABLE IF NOT EXISTS conversation_keys (
-  conv_id    TEXT PRIMARY KEY REFERENCES conversations(conv_id),
+  conv_id    TEXT NOT NULL REFERENCES conversations(conv_id),
+  epoch      BIGINT NOT NULL DEFAULT 1,
   key        BYTEA NOT NULL,
-  created_at BIGINT NOT NULL
+  from_seq   BIGINT NOT NULL DEFAULT 0,
+  until_seq  BIGINT,
+  created_at BIGINT NOT NULL,
+  PRIMARY KEY (conv_id, epoch)
 );
+-- 兼容早期单版本表：补列并迁移主键为 (conv_id, epoch)。
+ALTER TABLE conversation_keys ADD COLUMN IF NOT EXISTS epoch BIGINT NOT NULL DEFAULT 1;
+ALTER TABLE conversation_keys ADD COLUMN IF NOT EXISTS from_seq BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE conversation_keys ADD COLUMN IF NOT EXISTS until_seq BIGINT;
+DO $$
+BEGIN
+  IF EXISTS (
+    SELECT 1 FROM pg_constraint
+    WHERE conname = 'conversation_keys_pkey'
+      AND conrelid = 'conversation_keys'::regclass
+      AND array_length(conkey, 1) = 1
+  ) THEN
+    ALTER TABLE conversation_keys DROP CONSTRAINT conversation_keys_pkey;
+    ALTER TABLE conversation_keys ADD PRIMARY KEY (conv_id, epoch);
+  END IF;
+END $$;
 
 CREATE TABLE IF NOT EXISTS object_refs (
   object_key TEXT NOT NULL,
@@ -100,7 +120,8 @@ pub struct PgRedisStore {
 impl PgRedisStore {
     pub async fn connect(database_url: &str, redis_url: &str) -> Result<Self, ImError> {
         let pool = PgPoolOptions::new()
-            .max_connections(10)
+            // 并发测试/多实例共享同一 PG 时避免连接数打满；异步短事务 4 条足够。
+            .max_connections(4)
             .connect(database_url)
             .await
             .map_err(|err| {
@@ -224,6 +245,49 @@ impl PgRedisStore {
         .bind(role)
         .bind(now_millis())
         .execute(&self.pool)
+        .await
+        .map_err(|err| {
+            eprintln!("[pg] ensure_user failed: {err}");
+            ImError::Storage
+        })?;
+        Ok(())
+    }
+
+    /// 在事务内轮换会话密钥：把当前密钥退役于 `at_seq`，生成从 `at_seq+1` 生效的新版本。
+    /// 成员变更后调用，使离群者/加入前历史无法被新密钥解开。
+    async fn rotate_key(tx: &mut PgConnection, conv_id: &str, at_seq: i64) -> Result<(), ImError> {
+        let current: Option<(i64,)> = sqlx::query_as(
+            "SELECT epoch FROM conversation_keys
+              WHERE conv_id = $1 AND until_seq IS NULL
+              ORDER BY epoch DESC LIMIT 1",
+        )
+        .bind(conv_id)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        let new_epoch = current.map(|(epoch,)| epoch + 1).unwrap_or(1);
+
+        sqlx::query(
+            "UPDATE conversation_keys SET until_seq = GREATEST(COALESCE(until_seq, 0), $2)
+              WHERE conv_id = $1 AND until_seq IS NULL",
+        )
+        .bind(conv_id)
+        .bind(at_seq)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        let key = auth::random_key();
+        sqlx::query(
+            "INSERT INTO conversation_keys (conv_id, epoch, key, from_seq, until_seq, created_at)
+             VALUES ($1, $2, $3, $4, NULL, $5)",
+        )
+        .bind(conv_id)
+        .bind(new_epoch)
+        .bind(key.as_slice())
+        .bind(at_seq + 1)
+        .bind(now_millis())
+        .execute(&mut *tx)
         .await
         .map_err(|_| ImError::Storage)?;
         Ok(())
@@ -399,12 +463,16 @@ impl ServerStore for PgRedisStore {
                         msg_type, content, status, send_at, reply_to_msg_id
                    FROM messages
                   WHERE conv_id = $1 AND seq > $2
+                    AND seq > COALESCE(
+                      (SELECT cm.join_seq FROM conversation_members cm
+                        WHERE cm.conv_id = $1 AND cm.user_id = $4), 0)
                   ORDER BY seq ASC
                   LIMIT $3",
         )
         .bind(&frame.conv_id)
         .bind(frame.seq)
         .bind(limit)
+        .bind(&frame.sender_id)
         .fetch_all(&self.pool)
         .await
         .map_err(|_| ImError::Storage)?;
@@ -549,6 +617,7 @@ impl ServerStore for PgRedisStore {
             .await
             .map_err(|_| ImError::Storage)?;
         }
+        Self::rotate_key(&mut tx, &conv_id, 0).await?;
         tx.commit().await.map_err(|_| ImError::Storage)?;
 
         Ok(Frame {
@@ -573,22 +642,35 @@ impl ServerStore for PgRedisStore {
         {
             return Ok(error_frame(err.code()));
         }
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        let max_seq: i64 =
+            sqlx::query_scalar("SELECT max_seq FROM conversations WHERE conv_id = $1")
+                .bind(&frame.conv_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ImError::Storage)?;
         for id in &frame.member_ids {
             let trimmed = id.trim();
             if trimmed.is_empty() {
                 continue;
             }
+            // 新成员从当前 max_seq 之后开始可见；已有成员 join_seq 不变。
             sqlx::query(
                 "INSERT INTO conversation_members (conv_id, user_id, join_seq)
-                 VALUES ($1, $2, 0)
+                 VALUES ($1, $2, $3)
                  ON CONFLICT (conv_id, user_id) DO NOTHING",
             )
             .bind(&frame.conv_id)
             .bind(trimmed)
-            .execute(&self.pool)
+            .bind(max_seq)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ImError::Storage)?;
         }
+        // 邀请可能引入新成员：轮换密钥，使新成员拿不到入群前密钥。
+        Self::rotate_key(&mut tx, &frame.conv_id, max_seq).await?;
+        tx.commit().await.map_err(|_| ImError::Storage)?;
+
         let members = self.conversation_members(&frame.conv_id).await?;
         Ok(Frame {
             cmd: Cmd::InviteMembersAck as i32,
@@ -611,12 +693,22 @@ impl ServerStore for PgRedisStore {
         if owner.as_deref() == Some(frame.sender_id.as_str()) {
             return Ok(error_frame(ImError::Conflict.code()));
         }
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
         sqlx::query("DELETE FROM conversation_members WHERE conv_id = $1 AND user_id = $2")
             .bind(&frame.conv_id)
             .bind(&frame.sender_id)
-            .execute(&self.pool)
+            .execute(&mut *tx)
             .await
             .map_err(|_| ImError::Storage)?;
+        let max_seq: i64 =
+            sqlx::query_scalar("SELECT max_seq FROM conversations WHERE conv_id = $1")
+                .bind(&frame.conv_id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        // 成员退出必须轮换密钥，旧密钥持有者无法解密后续消息。
+        Self::rotate_key(&mut tx, &frame.conv_id, max_seq).await?;
+        tx.commit().await.map_err(|_| ImError::Storage)?;
         Ok(Frame {
             cmd: Cmd::LeaveGroupAck as i32,
             conv_id: frame.conv_id,
@@ -953,10 +1045,12 @@ impl ServerStore for PgRedisStore {
         .await
         .map_err(|_| ImError::Storage)?;
         for (conv_id,) in missing {
+            // 旧会话没有密钥版本时补 epoch=1（from_seq=0，当前有效）。
             let key = auth::random_key();
             sqlx::query(
-                "INSERT INTO conversation_keys (conv_id, key, created_at) VALUES ($1, $2, $3)
-                 ON CONFLICT (conv_id) DO NOTHING",
+                "INSERT INTO conversation_keys (conv_id, epoch, key, from_seq, until_seq, created_at)
+                 VALUES ($1, 1, $2, 0, NULL, $3)
+                 ON CONFLICT (conv_id, epoch) DO NOTHING",
             )
             .bind(&conv_id)
             .bind(key.as_slice())
@@ -967,10 +1061,14 @@ impl ServerStore for PgRedisStore {
         }
         tx.commit().await.map_err(|_| ImError::Storage)?;
 
-        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
-            "SELECT k.conv_id, k.key FROM conversation_keys k
-             JOIN conversation_members cm ON cm.conv_id = k.conv_id AND cm.user_id = $1
-             ORDER BY k.conv_id",
+        // 只下发该成员可见范围内的版本：当前有效密钥，或退役时间晚于其 join_seq 的旧版本
+        // （用于解密在途旧密钥消息）。加入前已退役的旧密钥不下发，从而解不开入群前历史。
+        let rows: Vec<(String, i64, Vec<u8>, bool)> = sqlx::query_as(
+            "SELECT k.conv_id, k.epoch, k.key, (k.until_seq IS NULL) AS is_current
+               FROM conversation_keys k
+               JOIN conversation_members cm ON cm.conv_id = k.conv_id AND cm.user_id = $1
+              WHERE k.until_seq IS NULL OR k.until_seq > cm.join_seq
+              ORDER BY k.conv_id, k.epoch ASC",
         )
         .bind(user_id)
         .fetch_all(&self.pool)
@@ -978,7 +1076,12 @@ impl ServerStore for PgRedisStore {
         .map_err(|_| ImError::Storage)?;
         Ok(rows
             .into_iter()
-            .map(|(conv_id, key)| SessionKey { conv_id, key })
+            .map(|(conv_id, epoch, key, is_current)| SessionKey {
+                conv_id,
+                epoch,
+                key,
+                is_current,
+            })
             .collect())
     }
 

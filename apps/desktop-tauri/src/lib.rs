@@ -161,6 +161,15 @@ fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<Ws
                     Cmd::PushMessage => {
                         let conv_id = frame.conv_id.clone();
                         if let Ok(fresh) = service.sync(&conv_id, 100) {
+                            // 若因密钥刚轮换而出现占位消息，立即 KeySync 后重新解密展示。
+                            let fresh = if fresh.iter().any(|m| m.undecryptable) {
+                                if let Some(app_state) = app.try_state::<state::AppState>() {
+                                    let _ = commands::sync_session_keys(&app_state);
+                                }
+                                service.list_messages(&conv_id, 100).unwrap_or(fresh)
+                            } else {
+                                fresh
+                            };
                             if !fresh.is_empty() {
                                 let _ = app.emit(
                                     commands::EVENT_MESSAGE,
@@ -197,12 +206,15 @@ fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<Ws
                         }
                     }
                     Cmd::PushConversations => {
-                        // 建群/邀请后被通知：同步服务端会话目录（含 join），再刷新界面。
+                        // 建群/邀请/退群后：同步会话目录（含 join）、轮换后的会话密钥，再刷新界面。
                         if let Ok(conversations) = service
                             .sync_conversations()
                             .and_then(|_| service.list_conversations())
                         {
                             let _ = app.emit(commands::EVENT_CONVERSATIONS, conversations);
+                        }
+                        if let Some(app_state) = app.try_state::<state::AppState>() {
+                            let _ = commands::sync_session_keys(&app_state);
                         }
                     }
                     _ => {}

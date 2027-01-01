@@ -478,18 +478,30 @@ pub trait ObjectStore: Send + Sync {
     fn delete(&self, key: &str) -> Result<(), ImError>;
 }
 
-/// 服务端按成员身份分发的会话密钥；key 为 32 字节对称密钥字节。
+/// 服务端按成员身份分发的会话密钥版本。
+/// `epoch` 单调递增；`is_current` 标记当前加密密钥，旧版本仅用于解密在途密文。
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionKey {
     pub conv_id: ConvId,
+    pub epoch: i64,
     pub key: Vec<u8>,
+    pub is_current: bool,
 }
 
-/// 本地会话密钥仓：key 以设备 KEK 加密落盘，明文不进日志与 DTO。
+/// 本地多版本会话密钥仓：key 以设备 KEK 加密落盘，明文不进日志与 DTO。
 pub trait KeyStore: Send + Sync {
+    /// 当前用于加密的会话密钥（最大 epoch）。
     fn key_for(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError>;
-    fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError>;
+    /// 该会话全部已知版本（解密在途旧密钥消息用），按 epoch 降序。
+    fn keys_for(&self, conv_id: &str) -> Result<Vec<Vec<u8>>, ImError>;
+    fn set_key(
+        &self,
+        conv_id: &str,
+        epoch: i64,
+        key: &[u8],
+        is_current: bool,
+    ) -> Result<(), ImError>;
 }
 
 impl<T: KeyStore + ?Sized> KeyStore for Arc<T> {
@@ -497,8 +509,18 @@ impl<T: KeyStore + ?Sized> KeyStore for Arc<T> {
         (**self).key_for(conv_id)
     }
 
-    fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError> {
-        (**self).set_key(conv_id, key)
+    fn keys_for(&self, conv_id: &str) -> Result<Vec<Vec<u8>>, ImError> {
+        (**self).keys_for(conv_id)
+    }
+
+    fn set_key(
+        &self,
+        conv_id: &str,
+        epoch: i64,
+        key: &[u8],
+        is_current: bool,
+    ) -> Result<(), ImError> {
+        (**self).set_key(conv_id, epoch, key, is_current)
     }
 }
 

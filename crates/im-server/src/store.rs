@@ -394,8 +394,37 @@ struct InMemoryInner {
     members: HashMap<String, HashSet<String>>,
     groups: HashMap<String, (String, String)>,
     users: HashMap<String, InMemoryUser>,
-    keys: HashMap<String, Vec<u8>>,
+    keys: HashMap<String, Vec<KeyVersion>>,
+    join_seqs: HashMap<(String, String), i64>,
     object_refs: HashSet<(String, String)>,
+}
+
+#[derive(Debug, Clone)]
+struct KeyVersion {
+    epoch: i64,
+    until_seq: Option<i64>,
+    key: Vec<u8>,
+}
+
+fn rotate_key_inner(inner: &mut InMemoryInner, conv_id: &str, at_seq: i64) {
+    let versions = inner.keys.entry(conv_id.to_owned()).or_default();
+    let new_epoch = versions
+        .iter()
+        .filter(|v| v.until_seq.is_none())
+        .map(|v| v.epoch)
+        .max()
+        .map(|epoch| epoch + 1)
+        .unwrap_or(1);
+    for version in versions.iter_mut() {
+        if version.until_seq.is_none() {
+            version.until_seq = Some(version.until_seq.unwrap_or(0).max(at_seq));
+        }
+    }
+    versions.push(KeyVersion {
+        epoch: new_epoch,
+        until_seq: None,
+        key: auth::random_key().to_vec(),
+    });
 }
 
 /// 内存实现的用户记录；display_name/role 暂只存储，控制台与协议暂不下发。
@@ -436,6 +465,10 @@ impl ServerStore for InMemoryStore {
             .entry(frame.conv_id.clone())
             .or_default()
             .insert(frame.sender_id.clone());
+        inner
+            .join_seqs
+            .entry((frame.conv_id.clone(), frame.sender_id.clone()))
+            .or_insert(0);
         Ok(Frame {
             cmd: Cmd::JoinAck as i32,
             conv_id: frame.conv_id,
@@ -515,6 +548,11 @@ impl ServerStore for InMemoryStore {
         if let Err(err) = ensure_group_member(&inner, &frame.conv_id, &frame.sender_id) {
             return Ok(error_frame(err.code()));
         }
+        let join_seq = inner
+            .join_seqs
+            .get(&(frame.conv_id.clone(), frame.sender_id.clone()))
+            .copied()
+            .unwrap_or(0);
         let after_seq = frame.seq;
         let limit = frame.limit.max(0) as usize;
         let messages = inner
@@ -523,7 +561,7 @@ impl ServerStore for InMemoryStore {
             .map(|items| {
                 items
                     .iter()
-                    .filter(|m| m.seq > after_seq)
+                    .filter(|m| m.seq > after_seq.max(join_seq))
                     .take(limit)
                     .cloned()
                     .collect()
@@ -584,9 +622,15 @@ impl ServerStore for InMemoryStore {
             }
         }
         inner.members.insert(conv_id.clone(), members.clone());
+        for user_id in &members {
+            inner
+                .join_seqs
+                .insert((conv_id.clone(), user_id.clone()), 0);
+        }
         inner
             .groups
             .insert(conv_id.clone(), (title.to_owned(), frame.sender_id.clone()));
+        rotate_key_inner(&mut inner, &conv_id, 0);
         Ok(Frame {
             cmd: Cmd::CreateGroupAck as i32,
             conv_id,
@@ -610,13 +654,31 @@ impl ServerStore for InMemoryStore {
                 return Ok(error_frame(ImError::Unauthorized.code()));
             }
         }
-        let members = inner.members.entry(frame.conv_id.clone()).or_default();
-        for id in &frame.member_ids {
-            if !id.trim().is_empty() {
-                members.insert(id.trim().to_owned());
+        let max_seq = inner.seq.get(&frame.conv_id).copied().unwrap_or(0);
+        let mut newly_added = Vec::new();
+        {
+            let members = inner.members.entry(frame.conv_id.clone()).or_default();
+            for id in &frame.member_ids {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if members.insert(trimmed.to_owned()) {
+                    newly_added.push(trimmed.to_owned());
+                }
             }
         }
-        let mut all: Vec<String> = members.iter().cloned().collect();
+        for user_id in newly_added {
+            inner
+                .join_seqs
+                .insert((frame.conv_id.clone(), user_id), max_seq);
+        }
+        rotate_key_inner(&mut inner, &frame.conv_id, max_seq);
+        let mut all: Vec<String> = inner
+            .members
+            .get(&frame.conv_id)
+            .map(|set| set.iter().cloned().collect())
+            .unwrap_or_default();
         all.sort();
         Ok(Frame {
             cmd: Cmd::InviteMembersAck as i32,
@@ -641,6 +703,11 @@ impl ServerStore for InMemoryStore {
         if let Some(members) = inner.members.get_mut(&frame.conv_id) {
             members.remove(&frame.sender_id);
         }
+        inner
+            .join_seqs
+            .remove(&(frame.conv_id.clone(), frame.sender_id.clone()));
+        let max_seq = inner.seq.get(&frame.conv_id).copied().unwrap_or(0);
+        rotate_key_inner(&mut inner, &frame.conv_id, max_seq);
         Ok(Frame {
             cmd: Cmd::LeaveGroupAck as i32,
             conv_id: frame.conv_id,
@@ -719,12 +786,31 @@ impl ServerStore for InMemoryStore {
         conv_ids.sort();
         let mut keys = Vec::with_capacity(conv_ids.len());
         for conv_id in conv_ids {
-            let key = inner
-                .keys
-                .entry(conv_id.clone())
-                .or_insert_with(|| auth::random_key().to_vec())
-                .clone();
-            keys.push(SessionKey { conv_id, key });
+            let join_seq = inner
+                .join_seqs
+                .get(&(conv_id.clone(), user_id.to_owned()))
+                .copied()
+                .unwrap_or(0);
+            // 兼容缺失密钥版本的旧内存会话。
+            let versions = inner.keys.entry(conv_id.clone()).or_insert_with(|| {
+                vec![KeyVersion {
+                    epoch: 1,
+                    until_seq: None,
+                    key: auth::random_key().to_vec(),
+                }]
+            });
+            for version in versions {
+                if version.until_seq.is_none()
+                    || version.until_seq.is_some_and(|until| until > join_seq)
+                {
+                    keys.push(SessionKey {
+                        conv_id: conv_id.clone(),
+                        epoch: version.epoch,
+                        key: version.key.clone(),
+                        is_current: version.until_seq.is_none(),
+                    });
+                }
+            }
         }
         Ok(keys)
     }
@@ -1179,5 +1265,93 @@ mod tests {
         assert_eq!(bob_list.len(), 1);
         assert_eq!(bob_list[0].conv_id, conv_id);
         assert!(stranger_list.is_empty());
+    }
+
+    #[tokio::test]
+    async fn join_seq_filters_history_and_membership_changes_rotate_keys() {
+        let store = InMemoryStore::default();
+        let created = store
+            .on_create_group(Frame {
+                cmd: Cmd::CreateGroup as i32,
+                sender_id: "alice".into(),
+                group_name: "轮换组".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let conv_id = created.conv_id;
+        let epoch1 = store
+            .session_keys("alice")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.conv_id == conv_id)
+            .unwrap();
+        assert_eq!(epoch1.epoch, 1);
+        assert!(epoch1.is_current);
+
+        let ack = store
+            .on_send_message(Frame {
+                cmd: Cmd::SendMessage as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "alice".into(),
+                client_msg_id: "c1".into(),
+                payload: vec![1, 2],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(ack.seq, 1);
+
+        store
+            .on_invite_members(Frame {
+                cmd: Cmd::InviteMembers as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "alice".into(),
+                member_ids: vec!["bob".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 新成员 join_seq=1，看不到入群前历史，且只拿到 epoch=2 密钥。
+        let pull = store
+            .on_pull(Frame {
+                cmd: Cmd::Pull as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "bob".into(),
+                seq: 0,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(pull.messages.is_empty());
+        let bob_keys = store.session_keys("bob").await.unwrap();
+        assert_eq!(bob_keys.len(), 1);
+        assert_eq!(bob_keys[0].epoch, 2);
+        assert_ne!(bob_keys[0].key, epoch1.key);
+
+        // 老成员保留 epoch=1 解历史，epoch=2 为当前加密密钥。
+        let alice_keys = store.session_keys("alice").await.unwrap();
+        assert_eq!(alice_keys.len(), 2);
+        assert!(!alice_keys[0].is_current);
+        assert!(alice_keys[1].is_current);
+        assert_eq!(alice_keys[1].key, bob_keys[0].key);
+
+        // 退出后轮换为 epoch=3；退出者不再有密钥。
+        store
+            .on_leave_group(Frame {
+                cmd: Cmd::LeaveGroup as i32,
+                conv_id: conv_id.clone(),
+                sender_id: "bob".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert!(store.session_keys("bob").await.unwrap().is_empty());
+        let alice_keys = store.session_keys("alice").await.unwrap();
+        assert_eq!(alice_keys.last().unwrap().epoch, 3);
+        assert!(alice_keys.last().unwrap().is_current);
     }
 }

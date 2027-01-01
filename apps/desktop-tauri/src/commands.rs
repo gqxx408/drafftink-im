@@ -189,7 +189,13 @@ fn store_session_key(app: &AppHandle, entry: &SessionKey) -> Result<(), ErrorPay
     let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
     let kek = auth_kek(app)?;
     let store = crate::keystore::open(data_dir.join("im.keys.sqlite3"), kek)?;
-    KeyStore::set_key(&store, &entry.conv_id, &entry.key)?;
+    KeyStore::set_key(
+        &store,
+        &entry.conv_id,
+        entry.epoch,
+        &entry.key,
+        entry.is_current,
+    )?;
     Ok(())
 }
 
@@ -253,7 +259,7 @@ pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, ErrorPayloa
 }
 
 /// 拉取本账号全部会话密钥并写入设备密钥仓；返回同步条数。
-pub fn sync_session_keys(state: &State<'_, AppState>) -> Result<usize, ErrorPayload> {
+pub fn sync_session_keys(state: &AppState) -> Result<usize, ErrorPayload> {
     let Some(ws) = state.ws_transport.as_ref() else {
         return Ok(0);
     };
@@ -263,7 +269,7 @@ pub fn sync_session_keys(state: &State<'_, AppState>) -> Result<usize, ErrorPayl
     let keys = ws.fetch_session_keys()?;
     let count = keys.len();
     for entry in keys {
-        key_store.set_key(&entry.conv_id, &entry.key)?;
+        key_store.set_key(&entry.conv_id, entry.epoch, &entry.key, entry.is_current)?;
     }
     Ok(count)
 }

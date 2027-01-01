@@ -85,13 +85,6 @@ where
         self.store.list_conversations()
     }
 
-    fn conversation_key(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
-        match self.key_store.as_ref() {
-            Some(store) => store.key_for(conv_id),
-            None => Ok(None),
-        }
-    }
-
     /// 配置了 KeyStore 时必须有会话密钥才加密；绝不静默回退全局密钥，
     /// 避免发出对端用其设备密钥无法解密的消息。离线演示（无 KeyStore）仍用全局密钥。
     fn encrypt_payload(&self, conv_id: &str, plain: &[u8]) -> Result<Vec<u8>, ImError> {
@@ -596,22 +589,24 @@ where
     /// 解密链：会话密钥优先，失败回退全局密钥（兼容旧本地数据）。
     /// `None` 表示配置了密钥仓但会话密钥尚未同步：展示占位，避免 sync 卡死。
     fn decrypt_message(&self, msg: &Message) -> Result<Option<Vec<u8>>, ImError> {
-        let conversation_key = self.conversation_key(&msg.conv_id)?;
-        if let Some(key) = conversation_key.as_ref() {
-            if let Ok(plain) = self.cipher.decrypt_with_key(key, &msg.content) {
-                return Ok(Some(plain));
-            }
-        }
-        match self.cipher.decrypt(&msg.content) {
-            Ok(plain) => Ok(Some(plain)),
-            Err(err) => {
-                if conversation_key.is_none() && self.key_store.is_some() {
-                    Ok(None)
-                } else {
-                    Err(err)
+        // 按 epoch 从新到旧尝试全部已知会话密钥版本（兼容成员变更后的在途旧密钥消息）。
+        if let Some(store) = self.key_store.as_ref() {
+            let versions = store.keys_for(&msg.conv_id)?;
+            for key in &versions {
+                if let Ok(plain) = self.cipher.decrypt_with_key(key, &msg.content) {
+                    return Ok(Some(plain));
                 }
             }
+            if versions.is_empty() {
+                // 会话密钥尚未同步：仅回退全局密钥以兼容旧本地密文，否则返回占位。
+                if let Ok(plain) = self.cipher.decrypt(&msg.content) {
+                    return Ok(Some(plain));
+                }
+                return Ok(None);
+            }
+            return Err(ImError::Crypto);
         }
+        self.cipher.decrypt(&msg.content).map(Some)
     }
 
     fn to_view(&self, msg: &Message) -> Result<MessageView, ImError> {
@@ -774,26 +769,55 @@ mod tests {
 
     type TestService = ImService<SqliteMessageStore, LoopbackTransport, Aes256GcmCipher>;
 
+    type MemoryKeyVersions = std::collections::HashMap<String, Vec<(i64, Vec<u8>, bool)>>;
+
     #[derive(Default)]
     struct MemoryKeyStore {
-        keys: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+        keys: std::sync::Mutex<MemoryKeyVersions>,
     }
 
     impl KeyStore for MemoryKeyStore {
         fn key_for(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
-            Ok(self
-                .keys
-                .lock()
-                .map_err(|_| ImError::Storage)?
-                .get(conv_id)
-                .cloned())
+            let guard = self.keys.lock().map_err(|_| ImError::Storage)?;
+            let versions = guard.get(conv_id).cloned().unwrap_or_default();
+            Ok(versions
+                .into_iter()
+                .find(|(_, _, current)| *current)
+                .or_else(|| {
+                    let mut sorted = guard.get(conv_id).cloned().unwrap_or_default();
+                    sorted.sort_by_key(|(epoch, _, _)| std::cmp::Reverse(*epoch));
+                    sorted.into_iter().next()
+                })
+                .map(|(_, key, _)| key))
         }
 
-        fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError> {
-            self.keys
-                .lock()
-                .map_err(|_| ImError::Storage)?
-                .insert(conv_id.to_owned(), key.to_vec());
+        fn keys_for(&self, conv_id: &str) -> Result<Vec<Vec<u8>>, ImError> {
+            let guard = self.keys.lock().map_err(|_| ImError::Storage)?;
+            let mut versions = guard.get(conv_id).cloned().unwrap_or_default();
+            versions.sort_by_key(|(epoch, _, _)| std::cmp::Reverse(*epoch));
+            Ok(versions.into_iter().map(|(_, key, _)| key).collect())
+        }
+
+        fn set_key(
+            &self,
+            conv_id: &str,
+            epoch: i64,
+            key: &[u8],
+            is_current: bool,
+        ) -> Result<(), ImError> {
+            let mut guard = self.keys.lock().map_err(|_| ImError::Storage)?;
+            let versions = guard.entry(conv_id.to_owned()).or_default();
+            if is_current {
+                for entry in versions.iter_mut() {
+                    entry.2 = false;
+                }
+            }
+            if let Some(entry) = versions.iter_mut().find(|(e, _, _)| *e == epoch) {
+                entry.1 = key.to_vec();
+                entry.2 = is_current;
+            } else {
+                versions.push((epoch, key.to_vec(), is_current));
+            }
             Ok(())
         }
     }
@@ -1170,7 +1194,7 @@ mod tests {
         let keys = Arc::new(MemoryKeyStore::default());
         let (svc, store, cipher) = keyed_service(keys.clone());
         let conv = svc.ensure_group_conversation("scoped", "密钥群").unwrap();
-        keys.set_key(&conv.conv_id, &[9u8; 32]).unwrap();
+        keys.set_key(&conv.conv_id, 1, &[9u8; 32], true).unwrap();
 
         let view = svc.send_text(&conv.conv_id, "按会话密钥加密").unwrap();
         assert_eq!(view.content_text, "按会话密钥加密");
@@ -1215,7 +1239,7 @@ mod tests {
         assert!(placeholder.content_text.contains("会话密钥"));
 
         // KeySync 后本地密钥到位，重新展示即可解密，无需重新拉取。
-        keys.set_key(&conv.conv_id, &[5u8; 32]).unwrap();
+        keys.set_key(&conv.conv_id, 1, &[5u8; 32], true).unwrap();
         let recovered = svc.list_messages(&conv.conv_id, 10).unwrap()[0].clone();
         assert!(!recovered.undecryptable);
         assert_eq!(recovered.content_text, "同事你好");
@@ -1261,6 +1285,55 @@ mod tests {
         let again = svc.sync_conversations().unwrap();
         assert_eq!(again, list);
         assert_eq!(*catalog.joins.lock().unwrap(), vec!["g_invited".to_owned()]);
+    }
+
+    #[test]
+    fn rotated_key_still_decrypts_in_flight_messages_but_encrypts_with_current() {
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (svc, store, cipher) = keyed_service(keys.clone());
+        let conv = svc.ensure_group_conversation("rotated", "轮换群").unwrap();
+        keys.set_key(&conv.conv_id, 1, &[1u8; 32], true).unwrap();
+
+        // 轮换前用 epoch=1 加密的在途消息。
+        let in_flight = Message {
+            msg_id: "in-flight".into(),
+            conv_id: conv.conv_id.clone(),
+            seq: 0,
+            sender_id: "peer".into(),
+            client_msg_id: "in-flight-c".into(),
+            msg_type: 1,
+            content: cipher
+                .encrypt_with_key(&[1u8; 32], "轮换前消息".as_bytes())
+                .unwrap(),
+            status: MessageStatus::Sent,
+            send_at: 100,
+            reply_to: None,
+        };
+        store.insert_message(&in_flight).unwrap();
+
+        // 成员变更触发轮换：epoch=2 成为当前加密密钥。
+        keys.set_key(&conv.conv_id, 1, &[1u8; 32], false).unwrap();
+        keys.set_key(&conv.conv_id, 2, &[2u8; 32], true).unwrap();
+
+        // 在途消息仍可解（多版本解密链）。
+        assert_eq!(
+            svc.list_messages(&conv.conv_id, 10).unwrap()[0].content_text,
+            "轮换前消息"
+        );
+        // 新消息用 epoch=2 加密，epoch=1 无法解开。
+        let view = svc.send_text(&conv.conv_id, "轮换后消息").unwrap();
+        assert_eq!(view.content_text, "轮换后消息");
+        let stored = store.get_message(&view.msg_id).unwrap().unwrap();
+        assert_eq!(
+            cipher.decrypt_with_key(&[1u8; 32], &stored.content),
+            Err(ImError::Crypto)
+        );
+        assert_eq!(
+            cipher
+                .decrypt_with_key(&[2u8; 32], &stored.content)
+                .unwrap(),
+            "轮换后消息".as_bytes()
+        );
     }
 
     #[test]
