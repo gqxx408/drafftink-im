@@ -424,12 +424,10 @@ pub fn send_attachment(
         return Err(ImError::invalid_argument("attachment").into());
     }
 
-    // 客户端密钥加密后才上传；对象存储与服务端只看到密文。
-    // 附件字节按会话密钥加密（WSS 模式），未同步密钥时回退全局密钥。
-    let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
-    // key 不含用户文件名，避免路径注入；命名空间前缀 conv/{conv_id}/ 供服务端做成员授权。
+    // 对象存储适配器内部按对象级独立密钥加密后上传，服务端只见密文；
+    // key 不含用户文件名，命名空间前缀 conv/{conv_id}/ 供服务端做成员授权。
     let object_key = object_key_for(&conv_id, "attachments", &format!("{}.bin", Uuid::new_v4()));
-    state.object_store.put(&object_key, &cipher_text)?;
+    state.object_store.put(&object_key, &input.bytes)?;
 
     let reference = AttachmentRef {
         msg_type: input.msg_type,
@@ -477,10 +475,8 @@ pub fn get_attachment(
         .ok_or(ImError::NotFound)?;
     let attachment = view.attachment.ok_or(ImError::NotFound)?;
     let object_key = attachment.object_key.ok_or(ImError::NotFound)?;
-    let cipher_text = state.object_store.get(&object_key)?;
-    state
-        .decrypt_bytes(&conv_id, &cipher_text)
-        .map_err(Into::into)
+    // 对象存储适配器内部用对象级密钥解密，返回明文字节。
+    state.object_store.get(&object_key).map_err(Into::into)
 }
 
 #[tauri::command]
@@ -587,9 +583,8 @@ pub fn send_voice(
     if input.bytes.is_empty() || input.bytes.len() > 8 * 1024 * 1024 {
         return Err(ImError::invalid_argument("voice").into());
     }
-    let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
     let object_key = object_key_for(&conv_id, "voices", &format!("{}.bin", Uuid::new_v4()));
-    state.object_store.put(&object_key, &cipher_text)?;
+    state.object_store.put(&object_key, &input.bytes)?;
 
     let reference = VoiceRef {
         duration_ms: input.duration_ms,
@@ -632,9 +627,9 @@ pub fn get_voice(
         .find(|message| message.msg_id == msg_id)
         .ok_or(ImError::NotFound)?;
     let voice = view.voice.ok_or(ImError::NotFound)?;
-    let cipher_text = state.object_store.get(&voice.object_key)?;
     state
-        .decrypt_bytes(&conv_id, &cipher_text)
+        .object_store
+        .get(&voice.object_key)
         .map_err(Into::into)
 }
 

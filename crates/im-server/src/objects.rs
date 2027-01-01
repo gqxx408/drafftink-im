@@ -30,6 +30,9 @@ pub struct ObjectGrantRequest {
 pub struct ObjectGrantResponse {
     pub url: String,
     pub expires_in: i64,
+    /// 对象级 32 字节密钥的 hex；put/get 时下发，refer 时为空（旧对象兼容为空）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_key_material: Option<String>,
 }
 
 /// 预签名器抽象：生产由 `S3ObjectStore` 实现（凭据仅在服务端）；测试可注入假实现。
@@ -61,11 +64,22 @@ pub async fn authorize_grant(
     let key_conv = conv_id_from_object_key(&request.object_key)
         .ok_or(ImError::invalid_argument("object_key"))?;
 
-    match request.op {
-        ObjectOp::Put | ObjectOp::Delete => {
+    // 对象级独立密钥：写入时生成并持久化，读取时按对象 key 返回同一把密钥，
+    // 与会话密钥解耦，从而转发到其它会话后仍能解密同一对象。
+    let object_key_material = match request.op {
+        ObjectOp::Put => {
             if request.conv_id != key_conv || !is_member(store, key_conv, user_id).await? {
                 return Err(ImError::Unauthorized);
             }
+            Some(hex::encode(
+                store.ensure_object_key(&request.object_key).await?,
+            ))
+        }
+        ObjectOp::Delete => {
+            if request.conv_id != key_conv || !is_member(store, key_conv, user_id).await? {
+                return Err(ImError::Unauthorized);
+            }
+            None
         }
         ObjectOp::Get => {
             let direct = is_member(store, key_conv, user_id).await?;
@@ -76,6 +90,10 @@ pub async fn authorize_grant(
             {
                 return Err(ImError::Unauthorized);
             }
+            store
+                .object_key(&request.object_key)
+                .await?
+                .map(hex::encode)
         }
         ObjectOp::Refer => {
             let can_read = is_member(store, key_conv, user_id).await?
@@ -92,15 +110,17 @@ pub async fn authorize_grant(
             return Ok(ObjectGrantResponse {
                 url: String::new(),
                 expires_in: 0,
+                object_key_material: None,
             });
         }
-    }
+    };
 
     let presigner = presigner.ok_or(ImError::Storage)?;
     let url = presigner.presign(request.op, &request.object_key, GRANT_TTL_SECS)?;
     Ok(ObjectGrantResponse {
         url,
         expires_in: GRANT_TTL_SECS,
+        object_key_material,
     })
 }
 
@@ -173,6 +193,8 @@ mod tests {
         .unwrap();
         assert!(put.url.contains("Put/conv/g_class/attachments/a.bin"));
         assert_eq!(put.expires_in, GRANT_TTL_SECS);
+        let dek = hex::decode(put.object_key_material.as_deref().unwrap()).unwrap();
+        assert_eq!(dek.len(), 32);
 
         // 非成员读写均拒绝。
         assert_eq!(
@@ -216,6 +238,7 @@ mod tests {
         .await
         .unwrap();
         assert!(get.url.contains("Get/conv/g_class/attachments/a.bin"));
+        assert_eq!(get.object_key_material, put.object_key_material);
     }
 
     #[tokio::test]

@@ -75,6 +75,8 @@ struct ObjectGrantResponse {
     url: String,
     #[serde(default)]
     expires_in: i64,
+    #[serde(default)]
+    object_key_material: Option<String>,
 }
 
 #[derive(Default)]
@@ -442,9 +444,20 @@ impl ObjectGrant for WsTransport {
         let response = self.rpc(frame, Cmd::ObjectGrantAck)?;
         let parsed: ObjectGrantResponse =
             serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)?;
+        let object_key_material = match parsed.object_key_material {
+            Some(hex_key) => {
+                let key = hex::decode(&hex_key).map_err(|_| ImError::Transport)?;
+                if key.len() != 32 {
+                    return Err(ImError::Transport);
+                }
+                key
+            }
+            None => Vec::new(),
+        };
         Ok(ObjectGrantReply {
             url: parsed.url,
             expires_in: parsed.expires_in,
+            object_key_material,
         })
     }
 }

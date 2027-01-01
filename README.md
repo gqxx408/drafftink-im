@@ -142,7 +142,7 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 - **身份**：`IM_AUTH_SECRET` 强制登录后，口令（PBKDF2-HMAC-SHA256）换 HMAC 令牌，握手绑定连接身份，业务帧不能冒充。
 - **消息机密性**：服务端按会话成员下发 32 字节会话密钥（`conversation_keys`，按 `epoch` 多版本），客户端按会话密钥 AES-256-GCM 加解密，密钥以设备 KEK 加密存 `im.keys.sqlite3`；附件/语音字节同样先加密再上传。`KeySync` 仅下发成员 `join_seq` 可见范围内的版本（当前密钥 + 入群后退役的旧版本用于解在途消息），缺密钥时拒绝发送而非静默降级。
 - **成员变更与历史隔离**：`conversation_members.join_seq` 记录新成员加入时的会话 `max_seq`，`Pull` 只返回 `seq > join_seq` 的消息；邀请新成员或成员退出时事务内轮换会话密钥并推送 `PushConversations` 通知剩余成员 `KeySync`，使新成员解不开入群前历史、退出者解不开后续消息。
-- **对象存储**：S3 凭据只在服务端；客户端仅申请 300 秒预签名 URL（`ObjectGrant`），按会话前缀与成员关系授权，转发以 `refer` 显式登记。
+- **对象存储**：S3 凭据只在服务端；客户端仅申请 300 秒预签名 URL（`ObjectGrant`），按会话前缀与成员关系授权，转发以 `refer` 显式登记。附件/语音字节用服务端托管的**对象级独立密钥**（`object_keys`，32 字节，Put 时生成、Get 时下发）加密，与会话密钥解耦；转发到目标会话后，被授权成员取得同一对象密钥即可解密，不再受会话密钥轮换影响。对象密钥由客户端适配器持有，不返回给前端。
 
 ### Tauri 命令（`apps/desktop-tauri`）
 

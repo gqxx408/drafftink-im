@@ -106,6 +106,12 @@ CREATE TABLE IF NOT EXISTS object_refs (
   conv_id    TEXT NOT NULL,
   PRIMARY KEY (object_key, conv_id)
 );
+
+CREATE TABLE IF NOT EXISTS object_keys (
+  object_key TEXT PRIMARY KEY,
+  key        BYTEA NOT NULL,
+  created_at BIGINT NOT NULL
+);
 ";
 
 const ROUTE_TTL_SECS: i64 = 24 * 3600;
@@ -1120,5 +1126,32 @@ impl ServerStore for PgRedisStore {
         .await
         .map_err(|_| ImError::Storage)?;
         Ok(allowed)
+    }
+
+    async fn ensure_object_key(&self, object_key: &str) -> Result<Vec<u8>, ImError> {
+        let key = auth::random_key();
+        let row: (Vec<u8>,) = sqlx::query_as(
+            "INSERT INTO object_keys (object_key, key, created_at)
+             VALUES ($1, $2, $3)
+             ON CONFLICT (object_key) DO UPDATE SET object_key = excluded.object_key
+             RETURNING key",
+        )
+        .bind(object_key)
+        .bind(key.as_slice())
+        .bind(now_millis())
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(row.0)
+    }
+
+    async fn object_key(&self, object_key: &str) -> Result<Option<Vec<u8>>, ImError> {
+        let row: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT key FROM object_keys WHERE object_key = $1")
+                .bind(object_key)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        Ok(row.map(|(key,)| key))
     }
 }

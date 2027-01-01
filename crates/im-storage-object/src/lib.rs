@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use im_ports::{conv_id_from_object_key, ImError, ObjectGrant, ObjectOp, ObjectStore};
+use im_ports::{conv_id_from_object_key, Cipher, ImError, ObjectGrant, ObjectOp, ObjectStore};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 
@@ -221,16 +221,20 @@ fn uri_encode(raw: &str) -> String {
 }
 
 /// 客户端对象存储：不持有任何 S3 凭据，仅通过服务端签发的短期 URL 读写。
+/// 对象字节用服务端托管的**对象级独立密钥**加密（与会话密钥解耦），
+/// 因此转发到其它会话后，目标成员仍可用同一对象密钥解密。
 /// 对象键必须带会话命名空间（`conv/{conv_id}/...`），会话 id 从键前缀解析。
 pub struct PresignedObjectStore {
     grant: Arc<dyn ObjectGrant>,
+    cipher: Arc<dyn Cipher>,
     http: Client,
 }
 
 impl PresignedObjectStore {
-    pub fn new(grant: Arc<dyn ObjectGrant>) -> Self {
+    pub fn new(grant: Arc<dyn ObjectGrant>, cipher: Arc<dyn Cipher>) -> Self {
         Self {
             grant,
+            cipher,
             http: Client::new(),
         }
     }
@@ -239,23 +243,29 @@ impl PresignedObjectStore {
         conv_id_from_object_key(key).ok_or(ImError::invalid_argument("object_key"))
     }
 
-    fn grant_url(&self, op: ObjectOp, key: &str) -> Result<String, ImError> {
+    fn grant_reply(&self, op: ObjectOp, key: &str) -> Result<im_ports::ObjectGrantReply, ImError> {
         let conv_id = Self::conv_for_key(key)?;
         let reply = self.grant.grant(op, conv_id, key)?;
         if reply.url.is_empty() {
             return Err(ImError::Storage);
         }
-        Ok(reply.url)
+        if reply.object_key_material.len() != 32 {
+            return Err(ImError::Crypto);
+        }
+        Ok(reply)
     }
 }
 
 impl ObjectStore for PresignedObjectStore {
-    fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ImError> {
-        let url = self.grant_url(ObjectOp::Put, key)?;
+    fn put(&self, key: &str, plain: &[u8]) -> Result<(), ImError> {
+        let reply = self.grant_reply(ObjectOp::Put, key)?;
+        let cipher_text = self
+            .cipher
+            .encrypt_with_key(&reply.object_key_material, plain)?;
         let response = self
             .http
-            .put(url)
-            .body(bytes.to_vec())
+            .put(reply.url)
+            .body(cipher_text)
             .send()
             .map_err(|_| ImError::Storage)?;
         if response.status().is_success() {
@@ -266,25 +276,70 @@ impl ObjectStore for PresignedObjectStore {
     }
 
     fn get(&self, key: &str) -> Result<Vec<u8>, ImError> {
-        let url = self.grant_url(ObjectOp::Get, key)?;
-        let response = self.http.get(url).send().map_err(|_| ImError::Storage)?;
+        let reply = self.grant_reply(ObjectOp::Get, key)?;
+        let response = self
+            .http
+            .get(reply.url)
+            .send()
+            .map_err(|_| ImError::Storage)?;
         if !response.status().is_success() {
             return Err(ImError::Storage);
         }
-        response
+        let cipher_text = response
             .bytes()
             .map(|bytes| bytes.to_vec())
-            .map_err(|_| ImError::Storage)
+            .map_err(|_| ImError::Storage)?;
+        self.cipher
+            .decrypt_with_key(&reply.object_key_material, &cipher_text)
     }
 
     fn delete(&self, key: &str) -> Result<(), ImError> {
-        let url = self.grant_url(ObjectOp::Delete, key)?;
-        let response = self.http.delete(url).send().map_err(|_| ImError::Storage)?;
+        let conv_id = Self::conv_for_key(key)?;
+        let reply = self.grant.grant(ObjectOp::Delete, conv_id, key)?;
+        if reply.url.is_empty() {
+            return Err(ImError::Storage);
+        }
+        let response = self
+            .http
+            .delete(reply.url)
+            .send()
+            .map_err(|_| ImError::Storage)?;
         if response.status().is_success() {
             Ok(())
         } else {
             Err(ImError::Storage)
         }
+    }
+}
+
+/// 离线演示对象存储：以设备密钥加密后存内存，接口与预签名版本一致（调用方传明文）。
+pub struct LocalCipherObjectStore {
+    inner: InMemoryObjectStore,
+    cipher: Arc<dyn Cipher>,
+}
+
+impl LocalCipherObjectStore {
+    pub fn new(cipher: Arc<dyn Cipher>) -> Self {
+        Self {
+            inner: InMemoryObjectStore::default(),
+            cipher,
+        }
+    }
+}
+
+impl ObjectStore for LocalCipherObjectStore {
+    fn put(&self, key: &str, plain: &[u8]) -> Result<(), ImError> {
+        let cipher_text = self.cipher.encrypt(plain)?;
+        self.inner.put(key, &cipher_text)
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>, ImError> {
+        let cipher_text = self.inner.get(key)?;
+        self.cipher.decrypt(&cipher_text)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ImError> {
+        self.inner.delete(key)
     }
 }
 
@@ -458,7 +513,25 @@ mod tests {
             Ok(im_ports::ObjectGrantReply {
                 url: self.url.clone(),
                 expires_in: 300,
+                object_key_material: vec![7u8; 32],
             })
+        }
+    }
+
+    struct TestCipher;
+
+    impl Cipher for TestCipher {
+        fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt(&self, cipher: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(cipher.to_vec())
+        }
+        fn encrypt_with_key(&self, _key: &[u8], plain: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt_with_key(&self, _key: &[u8], cipher: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(cipher.to_vec())
         }
     }
 
@@ -468,7 +541,7 @@ mod tests {
             ops: Mutex::new(Vec::new()),
             url: "http://127.0.0.1:1/unreachable".into(),
         });
-        let store = PresignedObjectStore::new(grant.clone());
+        let store = PresignedObjectStore::new(grant.clone(), Arc::new(TestCipher));
         // 旧格式键（无会话命名空间）直接拒绝，不发起授权请求。
         assert_eq!(
             store.get("attachments/legacy.bin"),

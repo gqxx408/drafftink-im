@@ -543,6 +543,11 @@ fn pg_redis_wss_object_grant_enforces_membership_and_refer() {
         .contains(&format!("Put/conv/{conv_ab}/attachments/")));
     assert_eq!(put.expires_in, 300);
     assert_eq!(
+        put.object_key_material.len(),
+        32,
+        "object-level DEK issued on put"
+    );
+    assert_eq!(
         mallory.grant(ObjectOp::Put, &conv_ab, &key).unwrap_err(),
         ImError::Unauthorized
     );
@@ -551,25 +556,23 @@ fn pg_redis_wss_object_grant_enforces_membership_and_refer() {
         ImError::Unauthorized
     );
 
-    // 同会话成员可读；非成员拒绝。
-    assert!(bob
-        .grant(ObjectOp::Get, &conv_ab, &key)
-        .unwrap()
-        .url
-        .contains("Get/"));
+    // 同会话成员可读，且拿到与写入时一致的对象级 DEK；非成员拒绝。
+    let bob_get = bob.grant(ObjectOp::Get, &conv_ab, &key).unwrap();
+    assert!(bob_get.url.contains("Get/"));
+    assert_eq!(bob_get.object_key_material, put.object_key_material);
     assert_eq!(
         mallory.grant(ObjectOp::Get, &conv_ab, &key).unwrap_err(),
         ImError::Unauthorized
     );
 
-    // 转发登记：alice 把对象登记到 conv_ac 后，charlie 可读；mallory 仍拒绝。
+    // 转发登记：alice 把对象登记到 conv_ac 后，charlie 可读并拿到同一对象级 DEK，
+    // 从而跨会话解密转发附件；mallory 仍拒绝。
     let refer = alice.grant(ObjectOp::Refer, &conv_ac, &key).unwrap();
     assert!(refer.url.is_empty());
-    assert!(charlie
-        .grant(ObjectOp::Get, &conv_ab, &key)
-        .unwrap()
-        .url
-        .contains("Get/"));
+    assert!(refer.object_key_material.is_empty());
+    let charlie_get = charlie.grant(ObjectOp::Get, &conv_ab, &key).unwrap();
+    assert!(charlie_get.url.contains("Get/"));
+    assert_eq!(charlie_get.object_key_material, put.object_key_material);
     assert_eq!(
         mallory.grant(ObjectOp::Get, &conv_ab, &key).unwrap_err(),
         ImError::Unauthorized

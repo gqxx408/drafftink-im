@@ -536,11 +536,14 @@ pub enum ObjectOp {
 }
 
 /// 服务端签发的短期对象访问授权；`refer` 时 `url` 为空、`expires_in` 为 0。
+/// `object_key_material` 为该对象独立的 32 字节加密密钥（put/get 时返回），
+/// 与会话密钥解耦，使转发附件在目标会话也能解密；不返回给前端。
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ObjectGrantReply {
     pub url: String,
     pub expires_in: i64,
+    pub object_key_material: Vec<u8>,
 }
 
 /// 对象授权端口：客户端据此拿到预签名 URL，不再持有任何对象存储凭据。

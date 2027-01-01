@@ -6,7 +6,7 @@ use im_core::ImService;
 use im_crypto::Aes256GcmCipher;
 use im_ports::{ImError, KeyStore, MessageBatchEvent, ObjectStore, ReceiptKind, Transport};
 use im_protocol::{frame_cmd, Cmd};
-use im_storage_object::{InMemoryObjectStore, PresignedObjectStore};
+use im_storage_object::{LocalCipherObjectStore, PresignedObjectStore};
 use im_storage_sqlite::SqliteMessageStore;
 use im_transport::{LoopbackTransport, TlsOptions, WsTransport};
 use tauri::{AppHandle, Builder, Emitter, Manager};
@@ -87,11 +87,11 @@ pub fn run() {
                 None
             };
 
-            // WSS 模式：对象存储凭据只留在服务端，客户端用短期预签名 URL 读写；
-            // 离线演示用进程内存储。客户端不再读取 IM_OBJECT_* 凭据。
+            // WSS 模式：对象存储凭据只留在服务端，客户端用短期预签名 URL + 对象级密钥读写；
+            // 离线演示用设备密钥加密的内存存储。客户端不再读取 IM_OBJECT_* 凭据。
             let object_store: Arc<dyn ObjectStore> = match ws_transport.clone() {
-                Some(ws) => Arc::new(PresignedObjectStore::new(ws)),
-                None => Arc::new(InMemoryObjectStore::default()),
+                Some(ws) => Arc::new(PresignedObjectStore::new(ws, cipher.clone())),
+                None => Arc::new(LocalCipherObjectStore::new(cipher.clone())),
             };
 
             let mut service = ImService::new(store, Arc::new(transport), cipher.clone(), identity);
@@ -111,7 +111,6 @@ pub fn run() {
 
             app.manage(state::AppState {
                 service,
-                cipher,
                 key_store,
                 object_store,
                 demo_transport,

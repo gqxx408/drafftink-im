@@ -86,6 +86,16 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// 对象级独立密钥：首次写入时生成并持久化，重复调用返回同一把 32 字节密钥。
+    async fn ensure_object_key(&self, _object_key: &str) -> Result<Vec<u8>, ImError> {
+        Err(ImError::Storage)
+    }
+
+    /// 读取已登记的对象密钥；未登记（旧对象）返回 None。
+    async fn object_key(&self, _object_key: &str) -> Result<Option<Vec<u8>>, ImError> {
+        Ok(None)
+    }
+
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
     async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
         Ok(Vec::new())
@@ -397,6 +407,7 @@ struct InMemoryInner {
     keys: HashMap<String, Vec<KeyVersion>>,
     join_seqs: HashMap<(String, String), i64>,
     object_refs: HashSet<(String, String)>,
+    object_keys: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone)]
@@ -832,6 +843,20 @@ impl ServerStore for InMemoryStore {
                     .get(conv_id)
                     .is_some_and(|members| members.contains(user_id))
         }))
+    }
+
+    async fn ensure_object_key(&self, object_key: &str) -> Result<Vec<u8>, ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        Ok(inner
+            .object_keys
+            .entry(object_key.to_owned())
+            .or_insert_with(|| auth::random_key().to_vec())
+            .clone())
+    }
+
+    async fn object_key(&self, object_key: &str) -> Result<Option<Vec<u8>>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        Ok(inner.object_keys.get(object_key).cloned())
     }
 
     async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
