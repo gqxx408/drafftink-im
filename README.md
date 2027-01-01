@@ -134,6 +134,8 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 
 对象授权：`ObjectGrant(28)`（payload `{op:"put"|"get"|"delete"|"refer", convId, objectKey}`）→ `ObjectGrantAck(29)`（payload `{url, expiresIn}`；`refer` 返回空 url）。对象键必须为 `conv/{convId}/{kind}/{name}`：put/delete 仅限对象所属会话成员且前缀匹配；get 允许所属会话成员或已通过 `refer` 登记的目标会话成员；`refer` 由能读该对象且属于目标会话的成员发起。服务端未配置对象存储时返回 `E_IM_STORAGE`（失败关闭）。
 
+会话目录：`ListConversations(30)` → `ListConversationsAck(31)`（payload 为 `Conversation[]` JSON，仅返回当前绑定身份所属会话）；建群/邀请成功后服务端向新成员在线设备推 `PushConversations(32)`，客户端据此同步目录、`Join` 并 `KeySync`。启用 `KeyStore` 时缺会话密钥会直接返回 `E_IM_CRYPTO` 拒绝发送，不静默回退全局密钥。
+
 ### 安全模型
 
 - **TLS**：服务端优先使用 `IM_TLS_CERT_PEM`/`IM_TLS_KEY_PEM`（校内 CA 签发）；未配置时生成一次性自签 CA + 叶子证书（SAN: `localhost` / `127.0.0.1` / `::1`）。客户端默认严格校验：信任 webpki 公共根，或 `IM_TLS_CA_CERT` / 数据目录 `tls-ca.pem` 指定的 CA，可选 `IM_TLS_CERT_SHA256` 叶子指纹固定；仅 `IM_TLS_INSECURE=1` 显式关闭。

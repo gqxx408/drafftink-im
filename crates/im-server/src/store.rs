@@ -81,6 +81,11 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
         Ok(false)
     }
 
+    /// 会话目录：按成员身份返回该用户可见的会话（服务端权威）。
+    async fn list_conversations_for(&self, _user_id: &str) -> Result<Vec<Conversation>, ImError> {
+        Ok(Vec::new())
+    }
+
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
     async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
         Ok(Vec::new())
@@ -197,6 +202,38 @@ impl ServerState {
 
     pub fn object_presigner(&self) -> Option<&Arc<dyn crate::objects::ObjectPresigner>> {
         self.object_presigner.as_ref()
+    }
+
+    pub async fn list_conversations_for(
+        &self,
+        user_id: &str,
+    ) -> Result<Vec<Conversation>, ImError> {
+        self.store.list_conversations_for(user_id).await
+    }
+
+    /// 建群/邀请后通知新成员的在线设备拉取会话目录与会话密钥。
+    pub async fn fanout_conversations(&self, user_ids: &[String]) -> Result<(), ImError> {
+        let base = Frame {
+            cmd: Cmd::PushConversations as i32,
+            ..Default::default()
+        };
+        for user in user_ids {
+            let mut targets = self.store.route_targets(user).await?;
+            targets.sort_by_key(|target| Reverse(target.last_seen));
+            let mut primary = true;
+            for target in targets {
+                let mut push = base.clone();
+                push.target_conn_id = target.conn_id.clone();
+                push.silent = !primary;
+                if target.node_id == self.node_id {
+                    let _ = self.registry.send(&target.conn_id, push);
+                } else {
+                    let _ = self.store.publish_push(&target.node_id, &push).await;
+                }
+                primary = false;
+            }
+        }
+        Ok(())
     }
 
     pub fn in_memory() -> Self {
@@ -832,6 +869,45 @@ impl ServerStore for InMemoryStore {
         }
         Ok(users.into_iter().collect())
     }
+
+    async fn list_conversations_for(&self, user_id: &str) -> Result<Vec<Conversation>, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut list: Vec<Conversation> = inner
+            .members
+            .iter()
+            .filter(|(_, members)| members.contains(user_id))
+            .map(|(conv_id, _)| {
+                let title = inner
+                    .groups
+                    .get(conv_id)
+                    .map(|(title, _)| title.clone())
+                    .unwrap_or_else(|| conv_id.clone());
+                let max_seq = inner.seq.get(conv_id).copied().unwrap_or(0);
+                let last_msg_at = inner
+                    .messages
+                    .get(conv_id)
+                    .and_then(|messages| messages.last())
+                    .map(|m| m.timestamp)
+                    .unwrap_or(0);
+                Conversation {
+                    conv_id: conv_id.clone(),
+                    conv_key: conv_id.clone(),
+                    kind: if conv_id.starts_with("g_") {
+                        ConversationKind::Group
+                    } else {
+                        ConversationKind::Single
+                    },
+                    title,
+                    max_seq,
+                    last_msg_at,
+                    join_seq: 0,
+                    unread: 0,
+                }
+            })
+            .collect();
+        list.sort_by_key(|conv| std::cmp::Reverse(conv.last_msg_at));
+        Ok(list)
+    }
 }
 
 pub fn ack_frame(msg_id: &str, conv_id: &str, seq: i64, at: i64) -> Frame {
@@ -1077,5 +1153,31 @@ mod tests {
         assert_eq!(alice_keys[0].key, bob_keys[0].key);
         assert_eq!(alice_keys[0].key.len(), 32);
         assert!(store.session_keys("stranger").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn conversation_catalog_is_scoped_to_members() {
+        let store = InMemoryStore::default();
+        let created = store
+            .on_create_group(Frame {
+                cmd: Cmd::CreateGroup as i32,
+                sender_id: "alice".into(),
+                group_name: "邀请同步群".into(),
+                member_ids: vec!["bob".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let conv_id = created.conv_id;
+
+        let alice_list = store.list_conversations_for("alice").await.unwrap();
+        let bob_list = store.list_conversations_for("bob").await.unwrap();
+        let stranger_list = store.list_conversations_for("stranger").await.unwrap();
+        assert_eq!(alice_list.len(), 1);
+        assert_eq!(alice_list[0].conv_id, conv_id);
+        assert_eq!(alice_list[0].title, "邀请同步群");
+        assert_eq!(bob_list.len(), 1);
+        assert_eq!(bob_list[0].conv_id, conv_id);
+        assert!(stranger_list.is_empty());
     }
 }

@@ -13,8 +13,9 @@ use std::{
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{
-    Ack, Cipher, ConvId, GroupAdmin, GroupInfo, ImError, Message, MessageStatus, ObjectGrant,
-    ObjectGrantReply, ObjectOp, ReceiptKind, Seq, SessionKey, Transport, UserId,
+    Ack, Cipher, ConvId, Conversation, ConversationCatalog, GroupAdmin, GroupInfo, ImError,
+    Message, MessageStatus, ObjectGrant, ObjectGrantReply, ObjectOp, ReceiptKind, Seq, SessionKey,
+    Transport, UserId,
 };
 use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
 use rustls::ClientConfig;
@@ -401,6 +402,21 @@ impl GroupAdmin for WsTransport {
     }
 }
 
+impl ConversationCatalog for WsTransport {
+    fn list_server_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        let frame = Frame {
+            cmd: Cmd::ListConversations as i32,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::ListConversationsAck)?;
+        serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)
+    }
+
+    fn join(&self, conv_id: &str) -> Result<(), ImError> {
+        WsTransport::join(self, conv_id)
+    }
+}
+
 impl ObjectGrant for WsTransport {
     fn grant(
         &self,
@@ -578,7 +594,7 @@ async fn run_session(
                         let Ok(frame) = decode(&bytes) else { continue; };
                         match frame_cmd(&frame) {
                             // 服务端主动推送不占用请求-响应的 pending 槽位。
-                            Cmd::PushMessage | Cmd::PushReceipt => {
+                            Cmd::PushMessage | Cmd::PushReceipt | Cmd::PushConversations => {
                                 let _ = push_tx.send(frame);
                             }
                             Cmd::Pong => last_pong = std::time::Instant::now(),

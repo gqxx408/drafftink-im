@@ -13,10 +13,13 @@ use std::{
 };
 
 use im_ports::{
-    Cipher, GroupAdmin, ImError, Message, MessageStatus, ObjectGrant, ObjectOp, ReceiptKind,
-    Transport,
+    Cipher, ConversationCatalog, GroupAdmin, ImError, Message, MessageStatus, ObjectGrant,
+    ObjectOp, ReceiptKind, Transport,
 };
-use im_server::{self_signed_tls, serve_with_config, PgRedisStore, ServerState};
+use im_protocol::{frame_cmd, Cmd};
+use im_server::{
+    self_signed_tls, serve_with_config, store::ServerStore, PgRedisStore, ServerState,
+};
 use im_transport::{TlsOptions, WsTransport};
 use tokio::net::TcpListener;
 
@@ -410,6 +413,44 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
     );
 }
 
+/// 并发首次 KeySync 不得因 conversation_keys 主键冲突而失败，且返回同一把密钥。
+#[test]
+fn pg_redis_concurrent_session_keys_are_idempotent() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!(
+            "[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run concurrent keysync test"
+        );
+        return;
+    };
+
+    let store = block_on(PgRedisStore::connect(&database_url, &redis_url)).unwrap();
+    let suffix = unique_suffix();
+    let conv_id = format!("s_keysync_{suffix}_a_b");
+    let user = format!("keysync_user_{suffix}");
+
+    block_on(async {
+        store
+            .on_join(im_protocol::Frame {
+                cmd: im_protocol::Cmd::Join as i32,
+                conv_id: conv_id.clone(),
+                sender_id: user.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let (a, b) = tokio::join!(store.session_keys(&user), store.session_keys(&user));
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a, b);
+        assert_eq!(a[0].conv_id, conv_id);
+        assert_eq!(a[0].key.len(), 32);
+    });
+}
+
 struct TestPresigner;
 
 impl im_server::ObjectPresigner for TestPresigner {
@@ -523,4 +564,105 @@ fn pg_redis_wss_object_grant_enforces_membership_and_refer() {
         mallory.grant(ObjectOp::Refer, &conv_ac, &key).unwrap_err(),
         ImError::Unauthorized
     );
+}
+
+/// 服务端会话目录：建群/邀请后通知被邀请端，成员可见、非成员不可见；
+/// 被邀请端可 join 并拿到同一把会话密钥。
+#[test]
+fn pg_redis_wss_conversation_catalog_and_invite_push() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!("[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run catalog test");
+        return;
+    };
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
+    let db_for_server = database_url.clone();
+    let rd_for_server = redis_url.clone();
+
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let store = Arc::new(
+                PgRedisStore::connect(&db_for_server, &rd_for_server)
+                    .await
+                    .expect("connect PG/Redis"),
+            );
+            let listener = TcpListener::from_std(listener).unwrap();
+            serve_with_config(listener, ServerState::new(store), server_config)
+                .await
+                .unwrap();
+        });
+    });
+
+    let suffix = unique_suffix();
+    let connect = |user: &str, device: &str| {
+        WsTransport::connect_with_options(format!("wss://{addr}"), user, device, None, tls.clone())
+            .unwrap()
+    };
+    let alice = connect("cat_alice", "dev-cat-a");
+    let bob = connect("cat_bob", "dev-cat-b");
+    let stranger = connect("cat_stranger", "dev-cat-s");
+
+    // 注册在线路由（建群后服务端据此推送 PushConversations）。
+    alice.join(&format!("s_cat_{suffix}_alice")).unwrap();
+    bob.join(&format!("s_cat_{suffix}_bob")).unwrap();
+
+    let info = alice
+        .create_group("邀请同步群", &["cat_bob".into()])
+        .unwrap();
+    let conv_id = info.conv_id;
+
+    // 被邀请端收到 PushConversations 推送帧。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut pushed = false;
+    while std::time::Instant::now() < deadline {
+        if let Some(frame) = bob.try_recv_push() {
+            if frame_cmd(&frame) == Cmd::PushConversations {
+                pushed = true;
+                break;
+            }
+        }
+        thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(pushed, "invited member should receive PushConversations");
+
+    // 会话目录按成员过滤：bob 可见群与真实标题，stranger 不可见。
+    let bob_convs = bob.list_server_conversations().unwrap();
+    let invited = bob_convs
+        .iter()
+        .find(|conv| conv.conv_id == conv_id)
+        .expect("invited conversation in bob catalog");
+    assert_eq!(invited.title, "邀请同步群");
+    assert!(!stranger
+        .list_server_conversations()
+        .unwrap()
+        .iter()
+        .any(|conv| conv.conv_id == conv_id));
+
+    // 被邀请端 join 后可拿到与创建者相同的会话密钥。
+    bob.join(&conv_id).unwrap();
+    let alice_key = alice
+        .fetch_session_keys()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.conv_id == conv_id)
+        .unwrap()
+        .key;
+    let bob_key = bob
+        .fetch_session_keys()
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.conv_id == conv_id)
+        .unwrap()
+        .key;
+    assert_eq!(alice_key, bob_key);
 }

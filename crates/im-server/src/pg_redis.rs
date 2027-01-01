@@ -790,6 +790,40 @@ impl ServerStore for PgRedisStore {
             .collect())
     }
 
+    async fn list_conversations_for(&self, user_id: &str) -> Result<Vec<Conversation>, ImError> {
+        let rows: Vec<(String, i64, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT c.conv_id, c.max_seq, c.last_msg_at, g.title, cm.join_seq
+               FROM conversations c
+               JOIN conversation_members cm ON cm.conv_id = c.conv_id AND cm.user_id = $1
+               LEFT JOIN groups g ON g.conv_id = c.conv_id
+              ORDER BY c.last_msg_at DESC LIMIT 200",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        Ok(rows
+            .into_iter()
+            .map(
+                |(conv_id, max_seq, last_msg_at, group_title, join_seq)| Conversation {
+                    conv_id: conv_id.clone(),
+                    conv_key: conv_id.clone(),
+                    kind: if conv_id.starts_with("g_") {
+                        ConversationKind::Group
+                    } else {
+                        ConversationKind::Single
+                    },
+                    title: group_title.unwrap_or_else(|| conv_id.clone()),
+                    max_seq,
+                    last_msg_at,
+                    join_seq,
+                    unread: 0,
+                },
+            )
+            .collect())
+    }
+
     async fn list_messages(&self, conv_id: &str, limit: i64) -> Result<Vec<Message>, ImError> {
         let rows: Vec<(
             String,
@@ -890,6 +924,12 @@ impl ServerStore for PgRedisStore {
 
     async fn session_keys(&self, user_id: &str) -> Result<Vec<SessionKey>, ImError> {
         let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        // 多端/多实例首次 KeySync 可能同时发现缺密钥；事务级 advisory lock
+        // 串行化“检查缺失 + 生成”，配合 ON CONFLICT DO NOTHING 兜底防止主键冲突。
+        sqlx::query("SELECT pg_advisory_xact_lock(884202)")
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
         // 单聊会话在首次消息前可能没有 conversations 行；成员会话统一补齐。
         sqlx::query(
             "INSERT INTO conversations (conv_id, max_seq, last_msg_at)
@@ -915,7 +955,8 @@ impl ServerStore for PgRedisStore {
         for (conv_id,) in missing {
             let key = auth::random_key();
             sqlx::query(
-                "INSERT INTO conversation_keys (conv_id, key, created_at) VALUES ($1, $2, $3)",
+                "INSERT INTO conversation_keys (conv_id, key, created_at) VALUES ($1, $2, $3)
+                 ON CONFLICT (conv_id) DO NOTHING",
             )
             .bind(&conv_id)
             .bind(key.as_slice())

@@ -37,6 +37,9 @@ pub enum Cmd {
     LoginAck = 27,
     ObjectGrant = 28,
     ObjectGrantAck = 29,
+    ListConversations = 30,
+    ListConversationsAck = 31,
+    PushConversations = 32,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -312,6 +315,8 @@ mod tests {
         assert_eq!(Cmd::try_from(25).unwrap(), Cmd::KeySyncAck);
         assert_eq!(Cmd::try_from(27).unwrap(), Cmd::LoginAck);
         assert_eq!(Cmd::try_from(29).unwrap(), Cmd::ObjectGrantAck);
+        assert_eq!(Cmd::try_from(31).unwrap(), Cmd::ListConversationsAck);
+        assert_eq!(Cmd::try_from(32).unwrap(), Cmd::PushConversations);
     }
 
     #[test]

@@ -234,13 +234,14 @@ pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, ErrorPayloa
     if let Some(ws) = state.ws_transport.as_ref() {
         ws.join(&single.conv_id)?;
         ws.join(&group.conv_id)?;
-        // KeySync 尽力而为：失败时消息以占位展示，重试后自动恢复。
-        if state.key_store.is_some() {
-            let _ = sync_session_keys(&state);
-        }
     }
 
-    let conversations = state.service.list_conversations()?;
+    // 会话目录以服务端为准：发现他人建群/邀请的新会话，并自动 join。
+    let conversations = state.service.sync_conversations()?;
+    // KeySync 失败必须可见，不允许静默回退到设备全局密钥发出对端不可读的消息。
+    if state.key_store.is_some() {
+        sync_session_keys(&state)?;
+    }
     let messages = state.service.list_messages(&single.conv_id, 200)?;
     Ok(BootstrapDto {
         me: state.service.me().to_owned(),
@@ -279,7 +280,7 @@ pub fn create_group(
         ws.join(&info.conv_id)?;
         // 新群的会话密钥在服务端创建时生成，本端立即同步以免首条消息无法解密。
         if state.key_store.is_some() {
-            let _ = sync_session_keys(&state);
+            sync_session_keys(&state)?;
         }
     }
     let conversations = state.service.list_conversations()?;
@@ -365,7 +366,8 @@ pub fn sync_conversation(
         )
         .map_err(|_| emit_failure())?;
     }
-    let conversations = state.service.list_conversations()?;
+    // 顺带同步服务端会话目录，发现被邀请的新群与新单聊。
+    let conversations = state.service.sync_conversations()?;
     app.emit(EVENT_CONVERSATIONS, conversations)
         .map_err(|_| emit_failure())?;
     Ok(fresh)

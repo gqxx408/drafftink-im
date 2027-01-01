@@ -96,7 +96,9 @@ pub fn run() {
 
             let mut service = ImService::new(store, Arc::new(transport), cipher.clone(), identity);
             if let Some(ws) = ws_transport.clone() {
-                service = service.with_group_admin(ws);
+                service = service
+                    .with_group_admin(ws.clone())
+                    .with_conversation_catalog(ws);
             }
             if let Some(ks) = key_store.clone() {
                 service = service.with_key_store(ks);
@@ -192,6 +194,15 @@ fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<Ws
                                     },
                                 );
                             }
+                        }
+                    }
+                    Cmd::PushConversations => {
+                        // 建群/邀请后被通知：同步服务端会话目录（含 join），再刷新界面。
+                        if let Ok(conversations) = service
+                            .sync_conversations()
+                            .and_then(|_| service.list_conversations())
+                        {
+                            let _ = app.emit(commands::EVENT_CONVERSATIONS, conversations);
                         }
                     }
                     _ => {}

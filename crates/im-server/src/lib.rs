@@ -390,13 +390,23 @@ async fn handle_connection(
                                 }
                             }
                             Cmd::CreateGroup => match state.on_create_group(frame).await {
-                                Ok(response) => send_frame(response),
+                                Ok(response) => {
+                                    let members = response.member_ids.clone();
+                                    send_frame(response);
+                                    let _ = state.fanout_conversations(&members).await;
+                                }
                                 Err(err) => send_frame(error_frame(err.code())),
                             },
-                            Cmd::InviteMembers => match state.on_invite_members(frame).await {
-                                Ok(response) => send_frame(response),
-                                Err(err) => send_frame(error_frame(err.code())),
-                            },
+                            Cmd::InviteMembers => {
+                                let invited = frame.member_ids.clone();
+                                match state.on_invite_members(frame).await {
+                                    Ok(response) => {
+                                        send_frame(response);
+                                        let _ = state.fanout_conversations(&invited).await;
+                                    }
+                                    Err(err) => send_frame(error_frame(err.code())),
+                                }
+                            }
                             Cmd::LeaveGroup => match state.on_leave_group(frame).await {
                                 Ok(response) => send_frame(response),
                                 Err(err) => send_frame(error_frame(err.code())),
@@ -405,6 +415,18 @@ async fn handle_connection(
                                 Ok(response) => send_frame(response),
                                 Err(err) => send_frame(error_frame(err.code())),
                             },
+                            Cmd::ListConversations => {
+                                let user =
+                                    identity.clone().unwrap_or_else(|| frame.sender_id.clone());
+                                match state.list_conversations_for(&user).await {
+                                    Ok(list) => send_frame(Frame {
+                                        cmd: Cmd::ListConversationsAck as i32,
+                                        payload: serde_json::to_vec(&list).unwrap_or_default(),
+                                        ..Default::default()
+                                    }),
+                                    Err(err) => send_frame(error_frame(err.code())),
+                                }
+                            }
                             Cmd::ObjectGrant => {
                                 // 对象授权复用已绑定身份（严格模式下上面已校验 sender_id）。
                                 let user = identity.clone().unwrap_or_else(|| frame.sender_id.clone());

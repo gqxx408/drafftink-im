@@ -7,10 +7,11 @@ use std::sync::Arc;
 use chrono::Utc;
 use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
-    AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
-    FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError, KeyStore,
-    Message, MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport, UserId,
-    VoicePayload, VoiceRef, WhiteboardCardPayload, MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
+    AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationCatalog,
+    ConversationKind, FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError,
+    KeyStore, Message, MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport,
+    UserId, VoicePayload, VoiceRef, WhiteboardCardPayload, MSG_TYPE_FILE_CARD,
+    MSG_TYPE_WHITEBOARD_CARD,
 };
 use uuid::Uuid;
 
@@ -26,6 +27,8 @@ where
     me: UserId,
     group_admin: Option<Arc<dyn GroupAdmin>>,
     key_store: Option<Arc<dyn KeyStore>>,
+    conversation_catalog: Option<Arc<dyn ConversationCatalog>>,
+    joined_convs: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 impl<S, T: ?Sized, C> ImService<S, T, C>
@@ -42,6 +45,8 @@ where
             me,
             group_admin: None,
             key_store: None,
+            conversation_catalog: None,
+            joined_convs: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
 
@@ -57,6 +62,29 @@ where
         self
     }
 
+    /// 接入服务端会话目录：支持发现他人建群/单聊，并自动 join 与同步本地会话。
+    pub fn with_conversation_catalog(mut self, catalog: Arc<dyn ConversationCatalog>) -> Self {
+        self.conversation_catalog = Some(catalog);
+        self
+    }
+
+    /// 从服务端会话目录同步本账号可见会话：写本地库并按需 join，
+    /// 使被邀请端无需重启即可发现新群并参与扇出。
+    pub fn sync_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        let Some(catalog) = self.conversation_catalog.as_ref() else {
+            return self.store.list_conversations();
+        };
+        let remote = catalog.list_server_conversations()?;
+        for conv in &remote {
+            self.upsert_conversation(conv)?;
+            let mut joined = self.joined_convs.lock().map_err(|_| ImError::Storage)?;
+            if joined.insert(conv.conv_id.clone()) {
+                catalog.join(&conv.conv_id)?;
+            }
+        }
+        self.store.list_conversations()
+    }
+
     fn conversation_key(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
         match self.key_store.as_ref() {
             Some(store) => store.key_for(conv_id),
@@ -64,9 +92,14 @@ where
         }
     }
 
+    /// 配置了 KeyStore 时必须有会话密钥才加密；绝不静默回退全局密钥，
+    /// 避免发出对端用其设备密钥无法解密的消息。离线演示（无 KeyStore）仍用全局密钥。
     fn encrypt_payload(&self, conv_id: &str, plain: &[u8]) -> Result<Vec<u8>, ImError> {
-        match self.conversation_key(conv_id)? {
-            Some(key) => self.cipher.encrypt_with_key(&key, plain),
+        match self.key_store.as_ref() {
+            Some(store) => {
+                let key = store.key_for(conv_id)?.ok_or(ImError::Crypto)?;
+                self.cipher.encrypt_with_key(&key, plain)
+            }
             None => self.cipher.encrypt(plain),
         }
     }
@@ -198,9 +231,14 @@ where
             join_seq: 0,
             unread: 0,
         };
-        self.store.ensure_conversation(&conv)?;
+        self.upsert_conversation(&conv)
+    }
+
+    /// 以服务端权威元数据写入本地会话，保留 max_seq / last_msg_at / join_seq。
+    fn upsert_conversation(&self, conv: &Conversation) -> Result<Conversation, ImError> {
+        self.store.ensure_conversation(conv)?;
         self.store
-            .get_conversation(conv_id)?
+            .get_conversation(&conv.conv_id)?
             .ok_or(ImError::NotFound)
     }
 
@@ -1181,6 +1219,63 @@ mod tests {
         let recovered = svc.list_messages(&conv.conv_id, 10).unwrap()[0].clone();
         assert!(!recovered.undecryptable);
         assert_eq!(recovered.content_text, "同事你好");
+    }
+
+    #[derive(Default)]
+    struct FakeCatalog {
+        joins: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ConversationCatalog for FakeCatalog {
+        fn list_server_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+            Ok(vec![Conversation {
+                conv_id: "g_invited".into(),
+                conv_key: "g_invited".into(),
+                kind: ConversationKind::Group,
+                title: "受邀教研组".into(),
+                max_seq: 3,
+                last_msg_at: 100,
+                join_seq: 0,
+                unread: 0,
+            }])
+        }
+
+        fn join(&self, conv_id: &str) -> Result<(), ImError> {
+            self.joins.lock().unwrap().push(conv_id.to_owned());
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn sync_conversations_discovers_server_catalog_and_joins_once() {
+        let (svc, _transport) = service();
+        let catalog = Arc::new(FakeCatalog::default());
+        let svc = svc.with_conversation_catalog(catalog.clone());
+
+        let list = svc.sync_conversations().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].conv_id, "g_invited");
+        assert_eq!(list[0].title, "受邀教研组");
+        assert_eq!(list[0].max_seq, 3);
+        // 重复同步不应重复 join，但本地会话保持权威元数据。
+        let again = svc.sync_conversations().unwrap();
+        assert_eq!(again, list);
+        assert_eq!(*catalog.joins.lock().unwrap(), vec!["g_invited".to_owned()]);
+    }
+
+    #[test]
+    fn keyed_service_refuses_to_send_without_conversation_key() {
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (svc, store, _cipher) = keyed_service(keys);
+        let conv = svc
+            .ensure_group_conversation("nokey", "未同步密钥群")
+            .unwrap();
+        // WSS 模式缺会话密钥时必须拒绝，而不是用设备全局密钥发出对端不可读的消息。
+        assert_eq!(svc.send_text(&conv.conv_id, "hello"), Err(ImError::Crypto));
+        assert!(store
+            .list_messages(&conv.conv_id, 0, 10)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

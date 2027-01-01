@@ -543,6 +543,22 @@ impl<T: ObjectGrant + ?Sized> ObjectGrant for Arc<T> {
     }
 }
 
+/// 服务端会话目录端口：按登录身份列出该用户可见的会话，并上报会话成员身份。
+pub trait ConversationCatalog: Send + Sync {
+    fn list_server_conversations(&self) -> Result<Vec<Conversation>, ImError>;
+    fn join(&self, conv_id: &str) -> Result<(), ImError>;
+}
+
+impl<T: ConversationCatalog + ?Sized> ConversationCatalog for Arc<T> {
+    fn list_server_conversations(&self) -> Result<Vec<Conversation>, ImError> {
+        (**self).list_server_conversations()
+    }
+
+    fn join(&self, conv_id: &str) -> Result<(), ImError> {
+        (**self).join(conv_id)
+    }
+}
+
 /// 会话命名空间对象键：`conv/{conv_id}/{kind}/{name}`。
 /// 前缀承载归属会话，服务端据此做成员校验与写入隔离。
 pub fn object_key_for(conv_id: &str, kind: &str, name: &str) -> String {

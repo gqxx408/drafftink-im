@@ -25,14 +25,13 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 按会话密钥加密字节；未配置密钥仓或缺密钥时回退全局密钥。
+    /// 按会话密钥加密字节；配置了密钥仓但缺密钥时拒绝发送（不静默降级）。
     pub fn encrypt_bytes(&self, conv_id: &str, plain: &[u8]) -> Result<Vec<u8>, im_ports::ImError> {
-        match self
-            .key_store
-            .as_ref()
-            .and_then(|ks| ks.key_for(conv_id).ok().flatten())
-        {
-            Some(key) => self.cipher.encrypt_with_key(&key, plain),
+        match self.key_store.as_ref() {
+            Some(store) => {
+                let key = store.key_for(conv_id)?.ok_or(im_ports::ImError::Crypto)?;
+                self.cipher.encrypt_with_key(&key, plain)
+            }
             None => self.cipher.encrypt(plain),
         }
     }
