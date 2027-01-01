@@ -7,12 +7,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use im_ports::{Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind};
+use im_ports::{
+    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind, SessionKey,
+};
 use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
 use redis::Client;
 use sqlx::{postgres::PgPoolOptions, PgPool};
 use uuid::Uuid;
 
+use crate::auth;
 use crate::store::{ack_frame, now_millis, ConnectionRegistry, RouteTarget, ServerStore};
 
 const SCHEMA: &str = "
@@ -60,6 +63,21 @@ CREATE TABLE IF NOT EXISTS groups (
   conv_id    TEXT PRIMARY KEY REFERENCES conversations(conv_id),
   title      TEXT NOT NULL,
   owner_id   TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS users (
+  user_id       TEXT PRIMARY KEY,
+  display_name  TEXT NOT NULL DEFAULT '',
+  password_salt BYTEA NOT NULL,
+  password_hash BYTEA NOT NULL,
+  role          TEXT NOT NULL DEFAULT 'teacher',
+  created_at    BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS conversation_keys (
+  conv_id    TEXT PRIMARY KEY REFERENCES conversations(conv_id),
+  key        BYTEA NOT NULL,
   created_at BIGINT NOT NULL
 );
 ";
@@ -168,6 +186,40 @@ impl PgRedisStore {
         if member.is_none() {
             return Err(ImError::Unauthorized);
         }
+        Ok(())
+    }
+
+    /// 学校统一开户；重复调用重置展示名/角色/口令，适合容器 bootstrap。
+    pub async fn ensure_user(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        password: &str,
+        role: &str,
+    ) -> Result<(), ImError> {
+        if user_id.trim().is_empty() || password.is_empty() {
+            return Err(ImError::invalid_argument("user"));
+        }
+        let salt = auth::new_salt();
+        let hash = auth::hash_password(password, &salt);
+        sqlx::query(
+            "INSERT INTO users (user_id, display_name, password_salt, password_hash, role, created_at)
+             VALUES ($1, $2, $3, $4, $5, $6)
+             ON CONFLICT (user_id) DO UPDATE SET
+               display_name  = excluded.display_name,
+               password_salt = excluded.password_salt,
+               password_hash = excluded.password_hash,
+               role          = excluded.role",
+        )
+        .bind(user_id)
+        .bind(display_name)
+        .bind(salt.as_slice())
+        .bind(hash.as_slice())
+        .bind(role)
+        .bind(now_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
         Ok(())
     }
 }
@@ -801,5 +853,85 @@ impl ServerStore for PgRedisStore {
         .await
         .map_err(|_| ImError::Storage)?;
         Ok(rows.into_iter().map(|(user,)| user).collect())
+    }
+
+    async fn verify_login(&self, user_id: &str, password: &str) -> Result<(), ImError> {
+        let row: Option<(Vec<u8>, Vec<u8>)> =
+            sqlx::query_as("SELECT password_salt, password_hash FROM users WHERE user_id = $1")
+                .bind(user_id)
+                .fetch_optional(&self.pool)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        let Some((salt, hash)) = row else {
+            return Err(ImError::Unauthorized);
+        };
+        if auth::verify_password(password, &salt, &hash) {
+            Ok(())
+        } else {
+            Err(ImError::Unauthorized)
+        }
+    }
+
+    async fn ensure_user(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        password: &str,
+        role: &str,
+    ) -> Result<(), ImError> {
+        PgRedisStore::ensure_user(self, user_id, display_name, password, role).await
+    }
+
+    async fn session_keys(&self, user_id: &str) -> Result<Vec<SessionKey>, ImError> {
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        // 单聊会话在首次消息前可能没有 conversations 行；成员会话统一补齐。
+        sqlx::query(
+            "INSERT INTO conversations (conv_id, max_seq, last_msg_at)
+             SELECT cm.conv_id, 0, 0 FROM conversation_members cm
+             WHERE cm.user_id = $1
+             ON CONFLICT (conv_id) DO NOTHING",
+        )
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+
+        let missing: Vec<(String,)> = sqlx::query_as(
+            "SELECT cm.conv_id FROM conversation_members cm
+             LEFT JOIN conversation_keys k ON k.conv_id = cm.conv_id
+             WHERE cm.user_id = $1 AND k.conv_id IS NULL
+             ORDER BY cm.conv_id",
+        )
+        .bind(user_id)
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        for (conv_id,) in missing {
+            let key = auth::random_key();
+            sqlx::query(
+                "INSERT INTO conversation_keys (conv_id, key, created_at) VALUES ($1, $2, $3)",
+            )
+            .bind(&conv_id)
+            .bind(key.as_slice())
+            .bind(now_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        }
+        tx.commit().await.map_err(|_| ImError::Storage)?;
+
+        let rows: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT k.conv_id, k.key FROM conversation_keys k
+             JOIN conversation_members cm ON cm.conv_id = k.conv_id AND cm.user_id = $1
+             ORDER BY k.conv_id",
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(rows
+            .into_iter()
+            .map(|(conv_id, key)| SessionKey { conv_id, key })
+            .collect())
     }
 }

@@ -93,6 +93,8 @@ export interface MessageView {
   fileCard?: FileCardView | null
   whiteboardCard?: WhiteboardCardView | null
   receipts: Receipt[]
+  /** 会话密钥未同步时的占位消息；拿到密钥后重新加载即恢复。 */
+  undecryptable?: boolean
 }
 
 export interface MessageBatchEvent {
@@ -114,6 +116,12 @@ export interface BootstrapDto {
   demoMode: boolean
   conversations: Conversation[]
   messages: MessageView[]
+}
+
+export interface AuthState {
+  loggedIn: boolean
+  userId: string | null
+  serverUrl: string | null
 }
 
 export interface ErrorPayload {

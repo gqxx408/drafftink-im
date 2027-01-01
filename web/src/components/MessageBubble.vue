@@ -235,7 +235,10 @@ function receiptCount(kind: ReceiptKind): number {
       >
         <div
           class="hula-bubble"
-          :class="{ 'attachment-bubble': message.attachment || message.forward || message.voice || message.fileCard || message.whiteboardCard }"
+          :class="{
+            'attachment-bubble': message.attachment || message.forward || message.voice || message.fileCard || message.whiteboardCard,
+            undecryptable: message.undecryptable,
+          }"
           @contextmenu.prevent="menuVisible = true"
         >
           <button
@@ -697,6 +700,12 @@ function receiptCount(kind: ReceiptKind): number {
   border: 1px solid var(--border);
   box-shadow: var(--shadow-bubble);
   line-height: 1.65;
+}
+
+.hula-bubble.undecryptable {
+  color: var(--muted);
+  font-style: italic;
+  background: var(--panel-soft);
 }
 
 .hula-msg-row.mine .hula-bubble {

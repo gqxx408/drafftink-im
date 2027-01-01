@@ -14,7 +14,7 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{
     Ack, Cipher, ConvId, GroupAdmin, GroupInfo, ImError, Message, MessageStatus, ReceiptKind, Seq,
-    Transport, UserId,
+    SessionKey, Transport, UserId,
 };
 use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
 use rustls::{
@@ -25,14 +25,39 @@ use rustls::{
 };
 use tokio::{net::TcpStream, sync::mpsc, time::interval};
 use tokio_tungstenite::{
-    connect_async_tls_with_config, tungstenite::Message as WsMessage, MaybeTlsStream,
-    WebSocketStream,
+    connect_async_tls_with_config,
+    tungstenite::{client::IntoClientRequest, http::header::AUTHORIZATION, Message as WsMessage},
+    MaybeTlsStream, WebSocketStream,
 };
 use uuid::Uuid;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
 const RECONNECT_DELAY: Duration = Duration::from_millis(500);
+
+#[derive(serde::Serialize)]
+struct LoginRequest {
+    user_id: String,
+    password: String,
+}
+
+#[derive(serde::Deserialize)]
+struct LoginResponse {
+    token: String,
+}
+
+#[derive(serde::Deserialize)]
+struct KeySyncPayload {
+    #[serde(default)]
+    keys: Vec<KeyEntry>,
+}
+
+#[derive(serde::Deserialize)]
+struct KeyEntry {
+    conv_id: String,
+    /// 32 字节会话密钥的 hex 编码；仅经 TLS 传输，不落日志。
+    key: String,
+}
 
 #[derive(Default)]
 struct LoopbackState {
@@ -223,6 +248,16 @@ impl WsTransport {
         user_id: impl Into<String>,
         device_id: impl Into<String>,
     ) -> Result<Self, ImError> {
+        Self::connect_with_token(url, user_id, device_id, None)
+    }
+
+    /// 带 Bearer token 连接：服务端在 TLS 握手时校验并绑定连接身份。
+    pub fn connect_with_token(
+        url: impl Into<String>,
+        user_id: impl Into<String>,
+        device_id: impl Into<String>,
+        token: Option<String>,
+    ) -> Result<Self, ImError> {
         let url = url.into();
         let user_id = user_id.into();
         let device_id = device_id.into();
@@ -236,7 +271,7 @@ impl WsTransport {
                     .enable_all()
                     .build()
                     .expect("failed to build ws runtime");
-                runtime.block_on(client_loop(url, rx, push_tx_for_loop));
+                runtime.block_on(client_loop(url, token, rx, push_tx_for_loop));
             })
             .map_err(|_| ImError::Transport)?;
         Ok(Self {
@@ -263,6 +298,53 @@ impl WsTransport {
         let guard = self.push_rx.lock().ok()?;
         let receiver = guard.as_ref()?;
         receiver.try_recv().ok()
+    }
+
+    /// 口令登录：服务端校验后签发 token 并在本连接上绑定身份。
+    /// token 由调用方持久化，之后通过 connect_with_token 复用，避免重复输密码。
+    pub fn login(&self, user_id: &str, password: &str) -> Result<String, ImError> {
+        let payload = serde_json::to_vec(&LoginRequest {
+            user_id: user_id.to_owned(),
+            password: password.to_owned(),
+        })
+        .map_err(|_| ImError::Transport)?;
+        let frame = Frame {
+            cmd: Cmd::Login as i32,
+            payload,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::LoginAck)?;
+        let parsed: LoginResponse =
+            serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)?;
+        if parsed.token.is_empty() {
+            return Err(ImError::Unauthorized);
+        }
+        Ok(parsed.token)
+    }
+
+    /// 拉取本账号所有会话的服务端托管密钥；服务端按成员身份过滤。
+    pub fn fetch_session_keys(&self) -> Result<Vec<SessionKey>, ImError> {
+        let frame = Frame {
+            cmd: Cmd::KeySync as i32,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::KeySyncAck)?;
+        let parsed: KeySyncPayload =
+            serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)?;
+        parsed
+            .keys
+            .into_iter()
+            .map(|entry| {
+                let key = hex::decode(&entry.key).map_err(|_| ImError::Transport)?;
+                if key.len() != 32 {
+                    return Err(ImError::Transport);
+                }
+                Ok(SessionKey {
+                    conv_id: entry.conv_id,
+                    key,
+                })
+            })
+            .collect()
     }
 
     fn rpc(&self, mut frame: Frame, expected: Cmd) -> Result<Frame, ImError> {
@@ -398,13 +480,22 @@ impl Transport for WsTransport {
     }
 }
 
-async fn connect_once(url: &str) -> Result<WsStream, ImError> {
+async fn connect_once(url: &str, token: Option<&str>) -> Result<WsStream, ImError> {
     let config = ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
         .with_no_client_auth();
     let connector = tokio_tungstenite::Connector::Rustls(Arc::new(config));
-    let (stream, _) = connect_async_tls_with_config(url, None, false, Some(connector))
+    // 令牌放在握手 Authorization 头：服务端在 accept 阶段完成身份校验与绑定。
+    let mut request = url.into_client_request().map_err(|_| ImError::Transport)?;
+    if let Some(token) = token {
+        let value = format!("Bearer {token}");
+        request.headers_mut().insert(
+            AUTHORIZATION,
+            value.parse().map_err(|_| ImError::Transport)?,
+        );
+    }
+    let (stream, _) = connect_async_tls_with_config(request, None, false, Some(connector))
         .await
         .map_err(|_| ImError::Transport)?;
     Ok(stream)
@@ -412,6 +503,7 @@ async fn connect_once(url: &str) -> Result<WsStream, ImError> {
 
 async fn client_loop(
     url: String,
+    token: Option<String>,
     mut rx: mpsc::UnboundedReceiver<Request>,
     push_tx: std_mpsc::Sender<Frame>,
 ) {
@@ -419,7 +511,7 @@ async fn client_loop(
         if rx.is_closed() {
             break;
         }
-        match connect_once(&url).await {
+        match connect_once(&url, token.as_deref()).await {
             Ok(stream) => {
                 let _ = run_session(stream, &mut rx, &push_tx).await;
             }
@@ -537,6 +629,12 @@ mod tests {
             Ok(plain.to_vec())
         }
         fn decrypt(&self, cipher: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(cipher.to_vec())
+        }
+        fn encrypt_with_key(&self, _key: &[u8], plain: &[u8]) -> Result<Vec<u8>, ImError> {
+            Ok(plain.to_vec())
+        }
+        fn decrypt_with_key(&self, _key: &[u8], cipher: &[u8]) -> Result<Vec<u8>, ImError> {
             Ok(cipher.to_vec())
         }
     }

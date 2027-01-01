@@ -2,7 +2,13 @@
 //!
 //! 帧协议与客户端完全解耦；内存后端仅用于测试与离线演示。
 
-use std::{env, fs::File, io::BufReader, sync::Arc, time::Duration};
+use std::{
+    env,
+    fs::File,
+    io::BufReader,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{ImError, MessageStatus};
@@ -12,18 +18,23 @@ use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     ServerConfig,
 };
-use tokio::{
-    net::{TcpListener, TcpStream},
-    sync::mpsc,
-    time::interval,
-};
+use tokio::{net::TcpListener, sync::mpsc, time::interval};
 use tokio_rustls::TlsAcceptor;
-use tokio_tungstenite::{accept_async, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{
+    accept_hdr_async,
+    tungstenite::handshake::server::{
+        ErrorResponse as WsErrorResponse, Request as WsRequest, Response as WsResponse,
+    },
+    tungstenite::http::{header::AUTHORIZATION, StatusCode},
+    tungstenite::Message as WsMessage,
+};
 
 pub mod admin;
+pub mod auth;
 pub mod pg_redis;
 pub mod store;
 
+pub use auth::AuthConfig;
 pub use pg_redis::PgRedisStore;
 pub use store::{InMemoryStore, ServerState};
 
@@ -78,6 +89,9 @@ fn tls_self_signed() -> Result<ServerConfig, ImError> {
         .map_err(|_| ImError::Crypto)
 }
 
+// tungstenite 的握手回调签名固定返回 `Response<Option<String>>`（ErrorResponse），
+// 体积由上游协议决定；此处无法改为 Box，故对整个 serve 关闭该 lint。
+#[allow(clippy::result_large_err)]
 pub async fn serve(listener: TcpListener, state: ServerState) -> Result<(), ImError> {
     let acceptor = TlsAcceptor::from(Arc::new(tls_config()?));
 
@@ -96,21 +110,69 @@ pub async fn serve(listener: TcpListener, state: ServerState) -> Result<(), ImEr
         let acceptor = acceptor.clone();
         let state = state.clone();
         tokio::spawn(async move {
-            let _ = handle_connection(stream, acceptor, state).await;
+            // 握手期鉴权：强制模式下从 Authorization 头校验 Bearer token，
+            // 校验失败直接以 401 拒绝升级；成功则绑定连接身份。
+            let bound_user: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+            let secret = state.auth().secret.clone();
+            let bound_for_cb = Arc::clone(&bound_user);
+            let callback = move |request: &WsRequest,
+                                 response: WsResponse|
+                  -> Result<WsResponse, WsErrorResponse> {
+                // 未带 token 的连接允许建立，但强制模式下只能发 Login 帧；
+                // 带了 token 则立即校验并绑定身份，校验失败直接拒绝升级。
+                let Some(header) = request.headers().get(AUTHORIZATION) else {
+                    return Ok(response);
+                };
+                let token = header
+                    .to_str()
+                    .ok()
+                    .and_then(|value| value.strip_prefix("Bearer "))
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let Some(secret) = secret.as_deref() else {
+                    return Ok(response);
+                };
+                let Some(token) = token else {
+                    return Err(reject_unauthorized());
+                };
+                match auth::verify_token(secret, token) {
+                    Ok(user_id) => {
+                        if let Ok(mut guard) = bound_for_cb.lock() {
+                            *guard = Some(user_id);
+                        }
+                        Ok(response)
+                    }
+                    Err(_) => Err(reject_unauthorized()),
+                }
+            };
+            let tls = match acceptor.accept(stream).await {
+                Ok(tls) => tls,
+                Err(_) => return,
+            };
+            let websocket = match accept_hdr_async(tls, callback).await {
+                Ok(websocket) => websocket,
+                Err(_) => return,
+            };
+            let identity = bound_user.lock().ok().and_then(|g| g.clone());
+            let _ = handle_connection(websocket, state, identity).await;
         });
     }
 }
 
+fn reject_unauthorized() -> WsErrorResponse {
+    WsResponse::builder()
+        .status(StatusCode::UNAUTHORIZED)
+        .body(None)
+        .expect("static unauthorized response")
+}
+
 async fn handle_connection(
-    stream: TcpStream,
-    acceptor: TlsAcceptor,
+    websocket: tokio_tungstenite::WebSocketStream<
+        tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
+    >,
     state: ServerState,
+    mut identity: Option<String>,
 ) -> Result<(), ImError> {
-    let tls = acceptor
-        .accept(stream)
-        .await
-        .map_err(|_| ImError::Transport)?;
-    let websocket = accept_async(tls).await.map_err(|_| ImError::Transport)?;
     let (mut sink, mut incoming) = websocket.split();
     let (conn_id, mut push_rx) = state.registry().register();
 
@@ -151,6 +213,35 @@ async fn handle_connection(
                 match message {
                     Ok(WsMessage::Binary(bytes)) => {
                         let Ok(frame) = decode(&bytes) else { continue; };
+
+                        match frame_cmd(&frame) {
+                            // 登录帧不需要已绑定身份；成功后在本连接上绑定并签发 token。
+                            Cmd::Login => {
+                                match handle_login(&state, &frame, &mut identity).await {
+                                    Ok(response) => send_frame(response),
+                                    Err(err) => send_frame(error_frame(err.code())),
+                                }
+                                continue;
+                            }
+                            Cmd::KeySync => {
+                                let user = identity.clone().unwrap_or_else(|| frame.sender_id.clone());
+                                match state.store().session_keys(&user).await {
+                                    Ok(keys) => send_frame(keys_frame(&keys)),
+                                    Err(err) => send_frame(error_frame(err.code())),
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+
+                        // 强制模式下，业务帧必须来自已绑定身份；冒充一律拒绝。
+                        if state.auth().enforced() {
+                            let bound = identity.clone().unwrap_or_default();
+                            if bound.is_empty() || frame.sender_id != bound {
+                                send_frame(error_frame(ImError::Unauthorized.code()));
+                                continue;
+                            }
+                        }
 
                         // 每帧携带 user_id/device_id，服务端只更新 Redis 路由，不参与消息正确性。
                         if !frame.sender_id.is_empty() && !frame.device_id.is_empty() {
@@ -252,4 +343,73 @@ async fn handle_connection(
     }
     state.registry().unregister(&conn_id);
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct LoginRequest {
+    user_id: String,
+    password: String,
+}
+
+#[derive(serde::Serialize)]
+struct LoginResponse {
+    token: String,
+    user_id: String,
+}
+
+#[derive(serde::Serialize)]
+struct KeyEntry {
+    conv_id: String,
+    /// hex 编码的 32 字节会话密钥；仅经 TLS 下发给会话成员。
+    key: String,
+}
+
+#[derive(serde::Serialize)]
+struct KeySyncPayload {
+    keys: Vec<KeyEntry>,
+}
+
+async fn handle_login(
+    state: &ServerState,
+    frame: &Frame,
+    identity: &mut Option<String>,
+) -> Result<Frame, ImError> {
+    let Some(secret) = state.auth().secret.as_deref() else {
+        return Err(ImError::Unauthorized);
+    };
+    let request: LoginRequest =
+        serde_json::from_slice(&frame.payload).map_err(|_| ImError::invalid_argument("login"))?;
+    state
+        .store()
+        .verify_login(&request.user_id, &request.password)
+        .await?;
+    let token = auth::issue_token(secret, &request.user_id, state.auth().token_ttl_secs)?;
+    *identity = Some(request.user_id.clone());
+    Ok(Frame {
+        cmd: Cmd::LoginAck as i32,
+        sender_id: request.user_id.clone(),
+        payload: serde_json::to_vec(&LoginResponse {
+            token,
+            user_id: request.user_id,
+        })
+        .map_err(|_| ImError::Crypto)?,
+        ..Default::default()
+    })
+}
+
+fn keys_frame(keys: &[im_ports::SessionKey]) -> Frame {
+    let payload = KeySyncPayload {
+        keys: keys
+            .iter()
+            .map(|entry| KeyEntry {
+                conv_id: entry.conv_id.clone(),
+                key: hex::encode(&entry.key),
+            })
+            .collect(),
+    };
+    Frame {
+        cmd: Cmd::KeySyncAck as i32,
+        payload: serde_json::to_vec(&payload).unwrap_or_default(),
+        ..Default::default()
+    }
 }

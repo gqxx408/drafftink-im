@@ -4,7 +4,7 @@ use std::{error::Error, fs, path::Path, sync::Arc, time::Duration};
 
 use im_core::ImService;
 use im_crypto::Aes256GcmCipher;
-use im_ports::{Cipher, ImError, MessageBatchEvent, ObjectStore, ReceiptKind, Transport};
+use im_ports::{ImError, KeyStore, MessageBatchEvent, ObjectStore, ReceiptKind, Transport};
 use im_protocol::{frame_cmd, Cmd};
 use im_storage_object::{InMemoryObjectStore, S3ObjectStore};
 use im_storage_sqlite::SqliteMessageStore;
@@ -12,6 +12,7 @@ use im_transport::{LoopbackTransport, WsTransport};
 use tauri::{AppHandle, Builder, Emitter, Manager};
 
 mod commands;
+mod keystore;
 mod state;
 
 type TransportBundle = (
@@ -33,6 +34,18 @@ pub fn run() {
             let cipher = Arc::new(Aes256GcmCipher::new(key));
             let store = Arc::new(SqliteMessageStore::open(data_dir.join("im.sqlite3"))?);
 
+            // 登录会话（user_id + token）以 KEK 加密落盘；身份不再写死。
+            let auth = commands::load_auth_session(&data_dir, &cipher);
+            let identity = auth
+                .as_ref()
+                .map(|session| session.user_id.clone())
+                .or_else(|| {
+                    std::env::var("IM_USER_ID")
+                        .ok()
+                        .filter(|value| !value.trim().is_empty())
+                })
+                .unwrap_or_else(|| "teacher_1".to_owned());
+
             // 优先级：环境变量 > 用户在启动弹窗保存的配置 > loopback 离线演示。
             let server_url = std::env::var("IM_SERVER_URL")
                 .ok()
@@ -45,17 +58,29 @@ pub fn run() {
                 });
             let (transport, demo_transport, ws_transport): TransportBundle = match server_url {
                 Some(url) => {
-                    let user_id =
-                        std::env::var("IM_USER_ID").unwrap_or_else(|_| "teacher_1".to_owned());
                     let device_id = std::env::var("IM_DEVICE_ID")
                         .unwrap_or_else(|_| format!("desktop-{}", std::process::id()));
-                    let ws = Arc::new(WsTransport::connect(url, user_id, device_id)?);
+                    let token = auth.as_ref().map(|session| session.token.clone());
+                    let ws = Arc::new(WsTransport::connect_with_token(
+                        url, &identity, &device_id, token,
+                    )?);
                     (ws.clone(), None, Some(ws))
                 }
                 None => {
                     let loopback = Arc::new(LoopbackTransport::new(cipher.clone()));
                     (loopback.clone(), Some(loopback), None)
                 }
+            };
+
+            // WSS 模式启用会话密钥仓（服务端托管密钥经 TLS 下发后加密落盘）；
+            // 离线演示保持全局密钥，兼容旧数据回放。
+            let key_store: Option<Arc<dyn KeyStore>> = if ws_transport.is_some() {
+                Some(Arc::new(keystore::open(
+                    data_dir.join("im.keys.sqlite3"),
+                    cipher.clone(),
+                )?))
+            } else {
+                None
             };
 
             // 配置 IM_OBJECT_ENDPOINT 等变量时走 S3/MinIO；否则进程内存储，便于离线演示。
@@ -65,12 +90,13 @@ pub fn run() {
             } else {
                 Arc::new(InMemoryObjectStore::default())
             };
-            let cipher_for_state: Arc<dyn Cipher> = cipher.clone();
 
-            let mut service =
-                ImService::new(store, Arc::new(transport), cipher, "teacher_1".to_owned());
+            let mut service = ImService::new(store, Arc::new(transport), cipher.clone(), identity);
             if let Some(ws) = ws_transport.clone() {
                 service = service.with_group_admin(ws);
+            }
+            if let Some(ks) = key_store.clone() {
+                service = service.with_key_store(ks);
             }
             let service = Arc::new(service);
 
@@ -80,7 +106,8 @@ pub fn run() {
 
             app.manage(state::AppState {
                 service,
-                cipher: cipher_for_state,
+                cipher,
+                key_store,
                 object_store,
                 demo_transport,
                 ws_transport,
@@ -90,6 +117,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::server_url,
             commands::set_server_url,
+            commands::auth_state,
+            commands::login,
+            commands::logout,
             commands::bootstrap,
             commands::create_group,
             commands::invite_members,
@@ -169,7 +199,7 @@ fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<Ws
         .expect("failed to spawn push worker");
 }
 
-fn load_or_create_key(path: &Path) -> Result<[u8; 32], Box<dyn Error>> {
+pub(crate) fn load_or_create_key(path: &Path) -> Result<[u8; 32], Box<dyn Error>> {
     if path.exists() {
         let bytes = fs::read(path)?;
         if bytes.len() != 32 {

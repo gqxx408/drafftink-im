@@ -9,10 +9,14 @@ use std::{
 };
 
 use async_trait::async_trait;
-use im_ports::{Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind};
+use im_ports::{
+    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind, SessionKey,
+};
 use im_protocol::{error_frame, push_message_frame, push_receipt_frame, Cmd, Frame, PbMessage};
 use tokio::sync::mpsc;
 use uuid::Uuid;
+
+use crate::auth::{self, AuthConfig};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteTarget {
@@ -44,6 +48,27 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
             users: self.list_users().await?,
             ..Default::default()
         })
+    }
+
+    /// 口令校验；未实现的 store 一律拒绝，避免默认放行。
+    async fn verify_login(&self, _user_id: &str, _password: &str) -> Result<(), ImError> {
+        Err(ImError::Unauthorized)
+    }
+
+    /// 学校统一开户（管理端调用）；重复调用覆盖展示名/角色，不动口令之外的状态。
+    async fn ensure_user(
+        &self,
+        _user_id: &str,
+        _display_name: &str,
+        _password: &str,
+        _role: &str,
+    ) -> Result<(), ImError> {
+        Err(ImError::invalid_argument("auth"))
+    }
+
+    /// 会话密钥下发：只返回该用户是成员的会话的密钥，缺失时按需生成。
+    async fn session_keys(&self, _user_id: &str) -> Result<Vec<SessionKey>, ImError> {
+        Ok(Vec::new())
     }
 
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
@@ -118,6 +143,7 @@ pub struct ServerState {
     store: Arc<dyn ServerStore>,
     pub node_id: String,
     pub registry: Arc<ConnectionRegistry>,
+    auth: Arc<AuthConfig>,
 }
 
 impl ServerState {
@@ -130,6 +156,20 @@ impl ServerState {
             store,
             node_id: node_id.into(),
             registry: Arc::new(ConnectionRegistry::default()),
+            auth: Arc::new(AuthConfig::default()),
+        }
+    }
+
+    pub fn with_auth(
+        store: Arc<dyn ServerStore>,
+        node_id: impl Into<String>,
+        auth: AuthConfig,
+    ) -> Self {
+        Self {
+            store,
+            node_id: node_id.into(),
+            registry: Arc::new(ConnectionRegistry::default()),
+            auth: Arc::new(auth),
         }
     }
 
@@ -139,6 +179,10 @@ impl ServerState {
 
     pub fn store(&self) -> &Arc<dyn ServerStore> {
         &self.store
+    }
+
+    pub fn auth(&self) -> &AuthConfig {
+        &self.auth
     }
 
     pub fn registry(&self) -> &Arc<ConnectionRegistry> {
@@ -286,6 +330,18 @@ struct InMemoryInner {
     routes: HashMap<String, HashMap<String, RouteTarget>>,
     members: HashMap<String, HashSet<String>>,
     groups: HashMap<String, (String, String)>,
+    users: HashMap<String, InMemoryUser>,
+    keys: HashMap<String, Vec<u8>>,
+}
+
+/// 内存实现的用户记录；display_name/role 暂只存储，控制台与协议暂不下发。
+#[derive(Debug, Clone)]
+#[allow(dead_code)]
+struct InMemoryUser {
+    display_name: String,
+    role: String,
+    salt: [u8; 16],
+    password_hash: [u8; 32],
 }
 
 fn ensure_group_member(inner: &InMemoryInner, conv_id: &str, user_id: &str) -> Result<(), ImError> {
@@ -549,6 +605,64 @@ impl ServerStore for InMemoryStore {
             },
         );
         Ok(())
+    }
+
+    async fn verify_login(&self, user_id: &str, password: &str) -> Result<(), ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let Some(user) = inner.users.get(user_id) else {
+            return Err(ImError::Unauthorized);
+        };
+        if auth::verify_password(password, &user.salt, &user.password_hash) {
+            Ok(())
+        } else {
+            Err(ImError::Unauthorized)
+        }
+    }
+
+    async fn ensure_user(
+        &self,
+        user_id: &str,
+        display_name: &str,
+        password: &str,
+        role: &str,
+    ) -> Result<(), ImError> {
+        if user_id.trim().is_empty() || password.is_empty() {
+            return Err(ImError::invalid_argument("user"));
+        }
+        let salt = auth::new_salt();
+        let hash = auth::hash_password(password, &salt);
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        inner.users.insert(
+            user_id.to_owned(),
+            InMemoryUser {
+                display_name: display_name.to_owned(),
+                role: role.to_owned(),
+                salt,
+                password_hash: hash,
+            },
+        );
+        Ok(())
+    }
+
+    async fn session_keys(&self, user_id: &str) -> Result<Vec<SessionKey>, ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        let mut conv_ids: Vec<String> = inner
+            .members
+            .iter()
+            .filter(|(_, members)| members.contains(user_id))
+            .map(|(conv_id, _)| conv_id.clone())
+            .collect();
+        conv_ids.sort();
+        let mut keys = Vec::with_capacity(conv_ids.len());
+        for conv_id in conv_ids {
+            let key = inner
+                .keys
+                .entry(conv_id.clone())
+                .or_insert_with(|| auth::random_key().to_vec())
+                .clone();
+            keys.push(SessionKey { conv_id, key });
+        }
+        Ok(keys)
     }
 
     async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
@@ -879,5 +993,43 @@ mod tests {
             .await
             .unwrap()
             .contains(&"student".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn keysync_requires_membership_and_login() {
+        let store = InMemoryStore::default();
+        store
+            .ensure_user("alice", "Alice", "pw-alice", "teacher")
+            .await
+            .unwrap();
+        store
+            .ensure_user("bob", "Bob", "pw-bob", "student")
+            .await
+            .unwrap();
+        store.verify_login("alice", "pw-alice").await.unwrap();
+        assert_eq!(
+            store.verify_login("alice", "bad").await.unwrap_err(),
+            ImError::Unauthorized
+        );
+
+        let created = store
+            .on_create_group(Frame {
+                cmd: Cmd::CreateGroup as i32,
+                sender_id: "alice".into(),
+                group_name: "密钥组".into(),
+                member_ids: vec!["bob".into()],
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let conv_id = created.conv_id;
+
+        let alice_keys = store.session_keys("alice").await.unwrap();
+        let bob_keys = store.session_keys("bob").await.unwrap();
+        assert_eq!(alice_keys.len(), 1);
+        assert_eq!(alice_keys[0].conv_id, conv_id);
+        assert_eq!(alice_keys[0].key, bob_keys[0].key);
+        assert_eq!(alice_keys[0].key.len(), 32);
+        assert!(store.session_keys("stranger").await.unwrap().is_empty());
     }
 }

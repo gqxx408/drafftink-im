@@ -6,6 +6,7 @@ import type {
   FileCardView,
   ForwardItem,
   GroupInfo,
+  AuthState,
   MessageBatchEvent,
   MessageView,
   WhiteboardCardView,
@@ -13,6 +14,18 @@ import type {
 
 export const EVENT_MESSAGE = 'im://message'
 export const EVENT_CONVERSATIONS = 'im://conversations'
+
+export function authState(): Promise<AuthState> {
+  return invoke<AuthState>('auth_state')
+}
+
+export function login(userId: string, password: string): Promise<void> {
+  return invoke<void>('login', { userId, password })
+}
+
+export function logout(): Promise<void> {
+  return invoke<void>('logout')
+}
 
 export function getServerUrl(): Promise<string | null> {
   return invoke<string | null>('server_url')

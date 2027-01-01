@@ -8,14 +8,14 @@ use axum::{
     http::{header, StatusCode},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use im_ports::ConversationKind;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 
-use crate::{store::ServerState, ImError};
+use crate::{auth, store::ServerState, AuthConfig, ImError};
 
 const INDEX_HTML: &str = include_str!("../admin/index.html");
 
@@ -25,6 +25,7 @@ struct AdminState {
     token: Arc<String>,
     backend: Arc<str>,
     started: Arc<Instant>,
+    auth: Arc<AuthConfig>,
 }
 
 #[derive(Serialize)]
@@ -233,23 +234,109 @@ pub async fn serve(
     state: ServerState,
     token: String,
     backend: &'static str,
+    auth: AuthConfig,
 ) -> Result<(), ImError> {
     let admin = AdminState {
         state,
         token: Arc::new(token),
         backend: Arc::from(backend),
         started: Arc::new(Instant::now()),
+        auth: Arc::new(auth),
     };
-    let app = Router::new()
+    // 登录端点必须公开：客户端用账号口令换取 token，其余接口仍需 Bearer。
+    let public = Router::new()
+        .route("/auth/login", post(auth_login))
+        .with_state(admin.clone());
+    let protected = Router::new()
         .route("/", get(index))
         .route("/api/overview", get(overview))
         .route("/api/conversations", get(conversations))
         .route("/api/messages", get(messages))
         .route("/api/routes", get(routes))
+        .route("/api/users", get(list_users).post(create_user))
         .with_state(admin.clone())
         .layer(middleware::from_fn_with_state(admin, require_auth));
 
-    axum::serve(listener, app)
+    axum::serve(listener, public.merge(protected))
         .await
         .map_err(|_| ImError::Transport)
+}
+
+#[derive(Deserialize)]
+struct LoginBody {
+    user_id: String,
+    password: String,
+}
+
+#[derive(Serialize)]
+struct LoginResponse {
+    token: String,
+    user_id: String,
+}
+
+async fn auth_login(
+    State(admin): State<AdminState>,
+    Json(body): Json<LoginBody>,
+) -> Result<Json<LoginResponse>, (StatusCode, String)> {
+    let Some(secret) = admin.auth.secret.as_deref() else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "auth disabled: set IM_AUTH_SECRET".to_owned(),
+        ));
+    };
+    admin
+        .state
+        .store()
+        .verify_login(&body.user_id, &body.password)
+        .await
+        .map_err(|_| (StatusCode::UNAUTHORIZED, "invalid credentials".to_owned()))?;
+    let token =
+        auth::issue_token(secret, &body.user_id, admin.auth.token_ttl_secs).map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "token issue failed".to_owned(),
+            )
+        })?;
+    Ok(Json(LoginResponse {
+        token,
+        user_id: body.user_id,
+    }))
+}
+
+#[derive(Deserialize)]
+struct CreateUserBody {
+    user_id: String,
+    display_name: Option<String>,
+    password: String,
+    role: Option<String>,
+}
+
+async fn create_user(
+    State(admin): State<AdminState>,
+    Json(body): Json<CreateUserBody>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    admin
+        .state
+        .store()
+        .ensure_user(
+            &body.user_id,
+            body.display_name.as_deref().unwrap_or(""),
+            &body.password,
+            body.role.as_deref().unwrap_or("teacher"),
+        )
+        .await
+        .map_err(|err| (StatusCode::BAD_REQUEST, err.code().to_owned()))?;
+    Ok(Json(serde_json::json!({ "ok": true })))
+}
+
+async fn list_users(
+    State(admin): State<AdminState>,
+) -> Result<Json<Vec<serde_json::Value>>, (StatusCode, String)> {
+    let users = admin.state.store().list_users().await.map_err(api_error)?;
+    Ok(Json(
+        users
+            .into_iter()
+            .map(|user| serde_json::json!({ "userId": user }))
+            .collect(),
+    ))
 }

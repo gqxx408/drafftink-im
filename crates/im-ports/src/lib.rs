@@ -314,6 +314,9 @@ pub struct MessageView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub whiteboard_card: Option<WhiteboardCardView>,
     pub receipts: Vec<Receipt>,
+    /// 会话密钥尚未同步时仅展示占位文本；密文仍保留在本地，拿到密钥后自动恢复。
+    #[serde(default)]
+    pub undecryptable: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -463,6 +466,9 @@ impl<T: Transport + ?Sized> Transport for Arc<T> {
 pub trait Cipher: Send + Sync {
     fn encrypt(&self, plain: &[u8]) -> Result<Vec<u8>, ImError>;
     fn decrypt(&self, cipher_text: &[u8]) -> Result<Vec<u8>, ImError>;
+    /// 按会话密钥加解密；与全局密钥共存，支撑学校托管的会话密钥模型。
+    fn encrypt_with_key(&self, key: &[u8], plain: &[u8]) -> Result<Vec<u8>, ImError>;
+    fn decrypt_with_key(&self, key: &[u8], cipher_text: &[u8]) -> Result<Vec<u8>, ImError>;
 }
 
 /// 对象存储端口：只传字节，不理解消息语义；密钥与凭据由 adapter 持有。
@@ -470,6 +476,30 @@ pub trait ObjectStore: Send + Sync {
     fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ImError>;
     fn get(&self, key: &str) -> Result<Vec<u8>, ImError>;
     fn delete(&self, key: &str) -> Result<(), ImError>;
+}
+
+/// 服务端按成员身份分发的会话密钥；key 为 32 字节对称密钥字节。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionKey {
+    pub conv_id: ConvId,
+    pub key: Vec<u8>,
+}
+
+/// 本地会话密钥仓：key 以设备 KEK 加密落盘，明文不进日志与 DTO。
+pub trait KeyStore: Send + Sync {
+    fn key_for(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError>;
+    fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError>;
+}
+
+impl<T: KeyStore + ?Sized> KeyStore for Arc<T> {
+    fn key_for(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
+        (**self).key_for(conv_id)
+    }
+
+    fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError> {
+        (**self).set_key(conv_id, key)
+    }
 }
 
 /// 稳定错误码：前端按 code 分支，message 仅用于展示。

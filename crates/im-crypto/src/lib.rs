@@ -60,6 +60,28 @@ impl Cipher for Aes256GcmCipher {
             .decrypt(nonce, sealed)
             .map_err(|_| ImError::Crypto)
     }
+
+    fn encrypt_with_key(&self, key: &[u8], plain: &[u8]) -> Result<Vec<u8>, ImError> {
+        let keyed = Aes256Gcm::new_from_slice(key).map_err(|_| ImError::Crypto)?;
+        let mut nonce_bytes = [0u8; NONCE_LEN];
+        rand::thread_rng().fill_bytes(&mut nonce_bytes);
+        let nonce = Nonce::from_slice(&nonce_bytes);
+        let sealed = keyed.encrypt(nonce, plain).map_err(|_| ImError::Crypto)?;
+        let mut out = Vec::with_capacity(NONCE_LEN + sealed.len());
+        out.extend_from_slice(&nonce_bytes);
+        out.extend_from_slice(&sealed);
+        Ok(out)
+    }
+
+    fn decrypt_with_key(&self, key: &[u8], cipher_text: &[u8]) -> Result<Vec<u8>, ImError> {
+        if cipher_text.len() <= NONCE_LEN || key.len() != KEY_LEN {
+            return Err(ImError::Crypto);
+        }
+        let keyed = Aes256Gcm::new_from_slice(key).map_err(|_| ImError::Crypto)?;
+        let (nonce_bytes, sealed) = cipher_text.split_at(NONCE_LEN);
+        let nonce = Nonce::from_slice(nonce_bytes);
+        keyed.decrypt(nonce, sealed).map_err(|_| ImError::Crypto)
+    }
 }
 
 #[cfg(test)]
@@ -98,5 +120,22 @@ mod tests {
         let b = Aes256GcmCipher::new(Aes256GcmCipher::generate_key());
         let encrypted = a.encrypt(b"secret").unwrap();
         assert_eq!(b.decrypt(&encrypted).unwrap_err(), ImError::Crypto);
+    }
+
+    #[test]
+    fn per_conversation_key_round_trip() {
+        let cipher = Aes256GcmCipher::new(Aes256GcmCipher::generate_key());
+        let conv_key = Aes256GcmCipher::generate_key();
+        let encrypted = cipher
+            .encrypt_with_key(&conv_key, "教研组通知".as_bytes())
+            .unwrap();
+        assert_eq!(
+            cipher.decrypt_with_key(&conv_key, &encrypted).unwrap(),
+            "教研组通知".as_bytes()
+        );
+        assert_eq!(
+            cipher.decrypt_with_key(&Aes256GcmCipher::generate_key(), &encrypted),
+            Err(ImError::Crypto)
+        );
     }
 }

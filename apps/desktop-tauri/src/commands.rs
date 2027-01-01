@@ -1,17 +1,19 @@
 //! Tauri 命令：请求—响应走 invoke，服务端主动下发走 emit。
 //! 这里不写业务逻辑，只做参数校验、调用 im-core、事件分发。
 
-use std::{fs, path::PathBuf};
+use std::{fs, path::PathBuf, sync::Arc};
 
+use im_crypto::Aes256GcmCipher;
 use im_ports::{
-    AttachmentRef, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, GroupInfo, ImError,
-    MessageBatchEvent, MessageView, VoiceRef, WhiteboardCardPayload,
+    AttachmentRef, Cipher, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, GroupInfo,
+    ImError, KeyStore, MessageBatchEvent, MessageView, SessionKey, VoiceRef, WhiteboardCardPayload,
 };
+use im_transport::WsTransport;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, State};
 use uuid::Uuid;
 
-use crate::state::AppState;
+use crate::{load_or_create_key, state::AppState};
 
 pub const EVENT_MESSAGE: &str = "im://message";
 pub const EVENT_CONVERSATIONS: &str = "im://conversations";
@@ -35,6 +37,151 @@ fn server_url_path(app: &AppHandle) -> Result<PathBuf, ErrorPayload> {
         .app_data_dir()
         .map(|dir| dir.join("server-url.txt"))
         .map_err(|_| ImError::Storage.into())
+}
+
+/// 解析生效的服务器地址：环境变量 > 配置文件；None 表示尚未配置。
+pub fn resolved_server_url(app: &AppHandle) -> Result<Option<String>, ErrorPayload> {
+    if let Ok(url) = std::env::var("IM_SERVER_URL") {
+        if !url.trim().is_empty() {
+            return Ok(Some(url.trim().to_owned()));
+        }
+    }
+    let path = server_url_path(app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let content = fs::read_to_string(path).map_err(|_| ImError::Storage)?;
+    let url = content.trim().to_owned();
+    Ok((!url.is_empty()).then_some(url))
+}
+
+// ---------------------------------------------------------------------------
+// 登录会话：user_id + token 以设备 KEK 加密落盘；重启后免密连接。
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct AuthSession {
+    pub user_id: String,
+    pub token: String,
+}
+
+fn auth_session_path(app: &AppHandle) -> Result<PathBuf, ErrorPayload> {
+    app.path()
+        .app_data_dir()
+        .map(|dir| dir.join("auth.json.enc"))
+        .map_err(|_| ImError::Storage.into())
+}
+
+pub fn load_auth_session(
+    data_dir: &std::path::Path,
+    cipher: &Aes256GcmCipher,
+) -> Option<AuthSession> {
+    let bytes = fs::read(data_dir.join("auth.json.enc")).ok()?;
+    let plain = cipher.decrypt(&bytes).ok()?;
+    serde_json::from_slice(&plain).ok()
+}
+
+fn save_auth_session(
+    data_dir: &std::path::Path,
+    cipher: &Aes256GcmCipher,
+    session: &AuthSession,
+) -> Result<(), ErrorPayload> {
+    let plain = serde_json::to_vec(session).map_err(|_| ImError::Storage)?;
+    let sealed = cipher.encrypt(&plain)?;
+    fs::write(data_dir.join("auth.json.enc"), sealed).map_err(|_| ImError::Storage)?;
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthStateDto {
+    pub logged_in: bool,
+    pub user_id: Option<String>,
+    pub server_url: Option<String>,
+}
+
+#[tauri::command]
+pub fn auth_state(app: AppHandle) -> Result<AuthStateDto, ErrorPayload> {
+    let session = auth_session(&app)?;
+    let server_url = resolved_server_url(&app)?;
+    Ok(AuthStateDto {
+        logged_in: session.is_some(),
+        user_id: session.map(|session| session.user_id),
+        server_url,
+    })
+}
+
+fn auth_session(app: &AppHandle) -> Result<Option<AuthSession>, ErrorPayload> {
+    let cipher = auth_kek(app)?;
+    let path = auth_session_path(app)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let bytes = fs::read(path).map_err(|_| ImError::Storage)?;
+    let plain = cipher.decrypt(&bytes)?;
+    serde_json::from_slice(&plain)
+        .map(Some)
+        .map_err(|_| ImError::Storage.into())
+}
+
+/// 登录会话与密钥仓共用设备 KEK（im.key 派生的 cipher）。
+fn auth_kek(app: &AppHandle) -> Result<Arc<Aes256GcmCipher>, ErrorPayload> {
+    let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
+    let key = load_or_create_key(&data_dir.join("im.key")).map_err(|_| ImError::Storage)?;
+    Ok(Arc::new(Aes256GcmCipher::new(key)))
+}
+
+/// 口令登录：换取 token 并同步会话密钥，保存后重启以带身份重连。
+#[tauri::command]
+pub fn login(app: AppHandle, user_id: String, password: String) -> Result<(), ErrorPayload> {
+    let user_id = user_id.trim().to_owned();
+    if user_id.is_empty() || password.is_empty() {
+        return Err(ImError::invalid_argument("credentials").into());
+    }
+    let url = resolved_server_url(&app)?.ok_or(ImError::NotFound)?;
+
+    // 临时连接仅用于 Login 握手；成功后另起连接做 KeySync。
+    let handshake = WsTransport::connect(&url, &user_id, format!("login-{}", std::process::id()))?;
+    let token = handshake.login(&user_id, &password)?;
+
+    let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
+    save_auth_session(
+        &data_dir,
+        auth_kek(&app)?.as_ref(),
+        &AuthSession {
+            user_id: user_id.clone(),
+            token: token.clone(),
+        },
+    )?;
+
+    let keyed = WsTransport::connect_with_token(
+        &url,
+        &user_id,
+        format!("keysync-{}", std::process::id()),
+        Some(token),
+    )?;
+    for entry in keyed.fetch_session_keys()? {
+        store_session_key(&app, &entry)?;
+    }
+    app.restart()
+}
+
+#[tauri::command]
+pub fn logout(app: AppHandle) -> Result<(), ErrorPayload> {
+    let path = auth_session_path(&app)?;
+    if path.exists() {
+        fs::remove_file(path).map_err(|_| ImError::Storage)?;
+    }
+    app.restart()
+}
+
+/// 把服务端下发的会话密钥写入设备密钥仓。
+fn store_session_key(app: &AppHandle, entry: &SessionKey) -> Result<(), ErrorPayload> {
+    let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
+    let kek = auth_kek(app)?;
+    let store = crate::keystore::open(data_dir.join("im.keys.sqlite3"), kek)?;
+    KeyStore::set_key(&store, &entry.conv_id, &entry.key)?;
+    Ok(())
 }
 
 /// 返回已配置的服务器地址；None 表示首次启动需要询问用户，Some("") 表示用户选择离线演示。
@@ -78,6 +225,10 @@ pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, ErrorPayloa
     if let Some(ws) = state.ws_transport.as_ref() {
         ws.join(&single.conv_id)?;
         ws.join(&group.conv_id)?;
+        // KeySync 尽力而为：失败时消息以占位展示，重试后自动恢复。
+        if state.key_store.is_some() {
+            let _ = sync_session_keys(&state);
+        }
     }
 
     let conversations = state.service.list_conversations()?;
@@ -91,6 +242,22 @@ pub fn bootstrap(state: State<'_, AppState>) -> Result<BootstrapDto, ErrorPayloa
     })
 }
 
+/// 拉取本账号全部会话密钥并写入设备密钥仓；返回同步条数。
+pub fn sync_session_keys(state: &State<'_, AppState>) -> Result<usize, ErrorPayload> {
+    let Some(ws) = state.ws_transport.as_ref() else {
+        return Ok(0);
+    };
+    let Some(key_store) = state.key_store.as_ref() else {
+        return Ok(0);
+    };
+    let keys = ws.fetch_session_keys()?;
+    let count = keys.len();
+    for entry in keys {
+        key_store.set_key(&entry.conv_id, &entry.key)?;
+    }
+    Ok(count)
+}
+
 #[tauri::command]
 pub fn create_group(
     app: AppHandle,
@@ -101,6 +268,10 @@ pub fn create_group(
     let info = state.service.create_group(&title, &member_ids)?;
     if let Some(ws) = state.ws_transport.as_ref() {
         ws.join(&info.conv_id)?;
+        // 新群的会话密钥在服务端创建时生成，本端立即同步以免首条消息无法解密。
+        if state.key_store.is_some() {
+            let _ = sync_session_keys(&state);
+        }
     }
     let conversations = state.service.list_conversations()?;
     app.emit(EVENT_CONVERSATIONS, conversations)
@@ -237,7 +408,8 @@ pub fn send_attachment(
     }
 
     // 客户端密钥加密后才上传；对象存储与服务端只看到密文。
-    let cipher_text = state.cipher.encrypt(&input.bytes)?;
+    // 附件字节按会话密钥加密（WSS 模式），未同步密钥时回退全局密钥。
+    let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
     // key 不含用户文件名，避免路径注入；扩展名对 S3 无语义。
     let object_key = format!("attachments/{}.bin", Uuid::new_v4());
     state.object_store.put(&object_key, &cipher_text)?;
@@ -289,7 +461,9 @@ pub fn get_attachment(
     let attachment = view.attachment.ok_or(ImError::NotFound)?;
     let object_key = attachment.object_key.ok_or(ImError::NotFound)?;
     let cipher_text = state.object_store.get(&object_key)?;
-    state.cipher.decrypt(&cipher_text).map_err(Into::into)
+    state
+        .decrypt_bytes(&conv_id, &cipher_text)
+        .map_err(Into::into)
 }
 
 #[tauri::command]
@@ -382,7 +556,7 @@ pub fn send_voice(
     if input.bytes.is_empty() || input.bytes.len() > 8 * 1024 * 1024 {
         return Err(ImError::invalid_argument("voice").into());
     }
-    let cipher_text = state.cipher.encrypt(&input.bytes)?;
+    let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
     let object_key = format!("voices/{}.bin", Uuid::new_v4());
     state.object_store.put(&object_key, &cipher_text)?;
 
@@ -428,7 +602,9 @@ pub fn get_voice(
         .ok_or(ImError::NotFound)?;
     let voice = view.voice.ok_or(ImError::NotFound)?;
     let cipher_text = state.object_store.get(&voice.object_key)?;
-    state.cipher.decrypt(&cipher_text).map_err(Into::into)
+    state
+        .decrypt_bytes(&conv_id, &cipher_text)
+        .map_err(Into::into)
 }
 
 #[tauri::command]

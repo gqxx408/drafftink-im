@@ -102,8 +102,11 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 | `IM_ADMIN_ADDR` | 空 | 只读管理台监听地址；为空不启用 |
 | `IM_ADMIN_TOKEN` | 空 | 管理台 Bearer token；为空时即使设了地址也不启用 |
 | `IM_SERVER_URL` | 空 | 桌面端 WSS 地址；优先级高于本地配置文件 |
-| `IM_USER_ID` | `teacher_1` | 桌面端登录用户 ID |
+| `IM_USER_ID` | `teacher_1` | 桌面端身份兜底；已登录时以登录账号为准 |
 | `IM_DEVICE_ID` | `desktop-<pid>` | 桌面端设备 ID，用于多端路由 |
+| `IM_AUTH_SECRET` | 空 | 服务端令牌签名密钥；设置后强制登录鉴权，未设置进入兼容模式（信任自报身份，仅限本地开发） |
+| `IM_AUTH_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期（秒） |
+| `IM_BOOTSTRAP_USER` / `IM_BOOTSTRAP_PASSWORD` | 空 | 服务端启动时幂等开户；配合 `IM_BOOTSTRAP_NAME` / `IM_BOOTSTRAP_ROLE`（默认 `teacher`） |
 | `IM_OBJECT_ENDPOINT` | 空 | S3/MinIO 端点；设置后桌面端启用对象存储 |
 | `IM_OBJECT_BUCKET` | 空 | 对象存储桶名 |
 | `IM_OBJECT_ACCESS_KEY` / `IM_OBJECT_SECRET_KEY` | 空 | 对象存储凭据（桌面端持有） |
@@ -119,15 +122,18 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 
 ### WSS 命令（`im-protocol`）
 
-见上文 `Cmd` 枚举与发送链路。帧字段：`cmd / seq / msg_id / client_msg_id / conv_id / sender_id / timestamp / payload / error_code / messages / msg_type / receipt_kind / limit / device_id / target_conn_id / silent / reply_to_msg_id`。`payload` 在客户端已是密文，服务端不解密。
+见上文 `Cmd` 枚举与发送链路。帧字段：`cmd / seq / msg_id / client_msg_id / conv_id / sender_id / timestamp / payload / error_code / messages / msg_type / receipt_kind / limit / device_id / target_conn_id / silent / reply_to_msg_id / member_ids / group_name / users`。`payload` 在客户端已是密文，服务端不解密。
 
-### Tauri 命令（17 个，`apps/desktop-tauri`）
+登录与会话密钥：`Login(26)`（payload 为 `{userId,password}` JSON）→ `LoginAck(27)`（payload 为 `{token,userId}`）；`KeySync(24)` → `KeySyncAck(25)`（payload 为 `{keys:[{convId,key(hex32)}]}`，仅下发给会话成员）。握手期可携带 `Authorization: Bearer <token>`，服务端校验并绑定连接身份；强制模式（设置了 `IM_AUTH_SECRET`）下业务帧的 `sender_id` 必须与绑定身份一致。
+
+### Tauri 命令（`apps/desktop-tauri`）
 
 | 类别 | 命令 |
 | --- | --- |
-| 配置 | `server_url`、`set_server_url` |
-| 会话与同步 | `bootstrap`、`list_conversations`、`list_messages`、`sync_conversation` |
-| 发送 | `send_text`、`send_attachment`、`send_forward`、`send_file_card`、`send_voice` |
+| 配置与登录 | `server_url`、`set_server_url`、`auth_state`、`login`、`logout` |
+| 会话与同步 | `bootstrap`、`list_conversations`、`list_messages`、`sync_conversation`、`group_members`、`list_users` |
+| 群管理 | `create_group`、`invite_members`、`leave_group` |
+| 发送 | `send_text`、`send_attachment`、`send_forward`、`send_file_card`、`send_voice`、`send_whiteboard_card` |
 | 读取 | `get_attachment`、`get_voice` |
 | 状态与回执 | `recall_message`、`mark_read`、`confirm_message` |
 | 演示 | `demo_peer_reply` |

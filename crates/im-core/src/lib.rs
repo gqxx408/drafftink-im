@@ -8,8 +8,8 @@ use chrono::Utc;
 use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
     AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationKind,
-    FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError, Message,
-    MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport, UserId,
+    FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError, KeyStore,
+    Message, MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport, UserId,
     VoicePayload, VoiceRef, WhiteboardCardPayload, MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
 };
 use uuid::Uuid;
@@ -25,6 +25,7 @@ where
     cipher: Arc<C>,
     me: UserId,
     group_admin: Option<Arc<dyn GroupAdmin>>,
+    key_store: Option<Arc<dyn KeyStore>>,
 }
 
 impl<S, T: ?Sized, C> ImService<S, T, C>
@@ -40,6 +41,7 @@ where
             cipher,
             me,
             group_admin: None,
+            key_store: None,
         }
     }
 
@@ -47,6 +49,26 @@ where
     pub fn with_group_admin(mut self, admin: Arc<dyn GroupAdmin>) -> Self {
         self.group_admin = Some(admin);
         self
+    }
+
+    /// 接入会话密钥仓：配置后按会话密钥加解密，未同步密钥的消息展示占位。
+    pub fn with_key_store(mut self, key_store: Arc<dyn KeyStore>) -> Self {
+        self.key_store = Some(key_store);
+        self
+    }
+
+    fn conversation_key(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
+        match self.key_store.as_ref() {
+            Some(store) => store.key_for(conv_id),
+            None => Ok(None),
+        }
+    }
+
+    fn encrypt_payload(&self, conv_id: &str, plain: &[u8]) -> Result<Vec<u8>, ImError> {
+        match self.conversation_key(conv_id)? {
+            Some(key) => self.cipher.encrypt_with_key(&key, plain),
+            None => self.cipher.encrypt(plain),
+        }
     }
 
     pub fn me(&self) -> &str {
@@ -370,7 +392,7 @@ where
         let now = Utc::now().timestamp_millis();
         let msg_id = Uuid::new_v4().to_string();
         let client_msg_id = Uuid::new_v4().to_string();
-        let content = self.cipher.encrypt(&plain)?;
+        let content = self.encrypt_payload(conv_id, &plain)?;
         let msg = Message {
             msg_id: msg_id.clone(),
             conv_id: conv_id.to_owned(),
@@ -533,8 +555,59 @@ where
         self.store.set_unread(conv_id, unread)
     }
 
+    /// 解密链：会话密钥优先，失败回退全局密钥（兼容旧本地数据）。
+    /// `None` 表示配置了密钥仓但会话密钥尚未同步：展示占位，避免 sync 卡死。
+    fn decrypt_message(&self, msg: &Message) -> Result<Option<Vec<u8>>, ImError> {
+        let conversation_key = self.conversation_key(&msg.conv_id)?;
+        if let Some(key) = conversation_key.as_ref() {
+            if let Ok(plain) = self.cipher.decrypt_with_key(key, &msg.content) {
+                return Ok(Some(plain));
+            }
+        }
+        match self.cipher.decrypt(&msg.content) {
+            Ok(plain) => Ok(Some(plain)),
+            Err(err) => {
+                if conversation_key.is_none() && self.key_store.is_some() {
+                    Ok(None)
+                } else {
+                    Err(err)
+                }
+            }
+        }
+    }
+
     fn to_view(&self, msg: &Message) -> Result<MessageView, ImError> {
-        let plain = self.cipher.decrypt(&msg.content)?;
+        let plain = match self.decrypt_message(msg)? {
+            Some(plain) => plain,
+            None => {
+                // 占位：密钥未同步。密文保留在本地，KeySync 后重新 list 即可解密。
+                let receipts = self
+                    .store
+                    .list_receipts(&msg.conv_id)?
+                    .into_iter()
+                    .filter(|r| r.msg_id == msg.msg_id)
+                    .collect();
+                return Ok(MessageView {
+                    msg_id: msg.msg_id.clone(),
+                    conv_id: msg.conv_id.clone(),
+                    seq: msg.seq,
+                    sender_id: msg.sender_id.clone(),
+                    client_msg_id: msg.client_msg_id.clone(),
+                    msg_type: msg.msg_type,
+                    content_text: "[尚未获取会话密钥，暂无法显示]".to_owned(),
+                    status: msg.status,
+                    send_at: msg.send_at,
+                    reply_to: msg.reply_to.clone(),
+                    attachment: None,
+                    forward: None,
+                    voice: None,
+                    file_card: None,
+                    whiteboard_card: None,
+                    receipts,
+                    undecryptable: true,
+                });
+            }
+        };
         let (content_text, attachment, forward, voice, file_card, whiteboard_card) =
             match msg.msg_type {
                 2 | 3 => {
@@ -648,6 +721,7 @@ where
             file_card,
             whiteboard_card,
             receipts,
+            undecryptable: false,
         })
     }
 }
@@ -661,6 +735,30 @@ mod tests {
     use im_transport::LoopbackTransport;
 
     type TestService = ImService<SqliteMessageStore, LoopbackTransport, Aes256GcmCipher>;
+
+    #[derive(Default)]
+    struct MemoryKeyStore {
+        keys: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    }
+
+    impl KeyStore for MemoryKeyStore {
+        fn key_for(&self, conv_id: &str) -> Result<Option<Vec<u8>>, ImError> {
+            Ok(self
+                .keys
+                .lock()
+                .map_err(|_| ImError::Storage)?
+                .get(conv_id)
+                .cloned())
+        }
+
+        fn set_key(&self, conv_id: &str, key: &[u8]) -> Result<(), ImError> {
+            self.keys
+                .lock()
+                .map_err(|_| ImError::Storage)?
+                .insert(conv_id.to_owned(), key.to_vec());
+            Ok(())
+        }
+    }
 
     fn service() -> (TestService, Arc<LoopbackTransport>) {
         let cipher = Arc::new(Aes256GcmCipher::new(Aes256GcmCipher::generate_key()));
@@ -1012,5 +1110,100 @@ mod tests {
             svc.group_members(&info.conv_id).unwrap(),
             vec!["student_8", "student_9"]
         );
+    }
+
+    fn keyed_service(
+        keys: Arc<MemoryKeyStore>,
+    ) -> (
+        ImService<SqliteMessageStore, LoopbackTransport, Aes256GcmCipher>,
+        Arc<SqliteMessageStore>,
+        Arc<Aes256GcmCipher>,
+    ) {
+        let cipher = Arc::new(Aes256GcmCipher::new(Aes256GcmCipher::generate_key()));
+        let store = Arc::new(SqliteMessageStore::open(":memory:").unwrap());
+        let transport = Arc::new(LoopbackTransport::new(cipher.clone()));
+        let svc = ImService::new(store.clone(), transport, cipher.clone(), "teacher_1".into())
+            .with_key_store(keys);
+        (svc, store, cipher)
+    }
+
+    #[test]
+    fn per_conversation_key_scopes_encryption() {
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (svc, store, cipher) = keyed_service(keys.clone());
+        let conv = svc.ensure_group_conversation("scoped", "密钥群").unwrap();
+        keys.set_key(&conv.conv_id, &[9u8; 32]).unwrap();
+
+        let view = svc.send_text(&conv.conv_id, "按会话密钥加密").unwrap();
+        assert_eq!(view.content_text, "按会话密钥加密");
+        let stored = store.get_message(&view.msg_id).unwrap().unwrap();
+        // 全局密钥解不开、会话密钥才能解开：密钥确实按会话隔离。
+        assert_eq!(cipher.decrypt(&stored.content), Err(ImError::Crypto));
+        assert_eq!(
+            cipher
+                .decrypt_with_key(&[9u8; 32], &stored.content)
+                .unwrap(),
+            "按会话密钥加密".as_bytes()
+        );
+    }
+
+    #[test]
+    fn missing_key_shows_placeholder_then_recovers() {
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (svc, store, cipher) = keyed_service(keys.clone());
+        let conv = svc
+            .ensure_group_conversation("latekey", "晚到的密钥")
+            .unwrap();
+
+        // 模拟他人用会话密钥加密的消息先到达，本端尚未 KeySync。
+        let peer_msg = Message {
+            msg_id: "peer-1".into(),
+            conv_id: conv.conv_id.clone(),
+            seq: 1,
+            sender_id: "someone".into(),
+            client_msg_id: "peer-c1".into(),
+            msg_type: 1,
+            content: cipher
+                .encrypt_with_key(&[5u8; 32], "同事你好".as_bytes())
+                .unwrap(),
+            status: MessageStatus::Sent,
+            send_at: 100,
+            reply_to: None,
+        };
+        store.insert_message(&peer_msg).unwrap();
+
+        let placeholder = svc.list_messages(&conv.conv_id, 10).unwrap()[0].clone();
+        assert!(placeholder.undecryptable);
+        assert!(placeholder.content_text.contains("会话密钥"));
+
+        // KeySync 后本地密钥到位，重新展示即可解密，无需重新拉取。
+        keys.set_key(&conv.conv_id, &[5u8; 32]).unwrap();
+        let recovered = svc.list_messages(&conv.conv_id, 10).unwrap()[0].clone();
+        assert!(!recovered.undecryptable);
+        assert_eq!(recovered.content_text, "同事你好");
+    }
+
+    #[test]
+    fn legacy_global_cipher_messages_still_readable() {
+        let keys = Arc::new(MemoryKeyStore::default());
+        let (svc, store, cipher) = keyed_service(keys);
+        let conv = svc.ensure_group_conversation("legacy", "旧数据群").unwrap();
+
+        let legacy = Message {
+            msg_id: "legacy-1".into(),
+            conv_id: conv.conv_id.clone(),
+            seq: 1,
+            sender_id: "someone".into(),
+            client_msg_id: "legacy-c1".into(),
+            msg_type: 1,
+            content: cipher.encrypt("旧版密文".as_bytes()).unwrap(),
+            status: MessageStatus::Sent,
+            send_at: 100,
+            reply_to: None,
+        };
+        store.insert_message(&legacy).unwrap();
+        let view = svc.list_messages(&conv.conv_id, 10).unwrap()[0].clone();
+        assert!(!view.undecryptable);
+        assert_eq!(view.content_text, "旧版密文");
     }
 }

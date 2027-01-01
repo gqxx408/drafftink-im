@@ -31,6 +31,10 @@ pub enum Cmd {
     LeaveGroupAck = 19,
     ListUsers = 20,
     ListUsersAck = 21,
+    KeySync = 24,
+    KeySyncAck = 25,
+    Login = 26,
+    LoginAck = 27,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -303,6 +307,8 @@ mod tests {
         assert_eq!(decoded.member_ids, frame.member_ids);
         assert_eq!(decoded.users, frame.users);
         assert_eq!(Cmd::try_from(21).unwrap(), Cmd::ListUsersAck);
+        assert_eq!(Cmd::try_from(25).unwrap(), Cmd::KeySyncAck);
+        assert_eq!(Cmd::try_from(27).unwrap(), Cmd::LoginAck);
     }
 
     #[test]

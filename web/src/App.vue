@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
+import { onMounted, onUnmounted, ref, watch } from 'vue'
 import * as api from './api'
 import { useImStore } from './stores/im'
 import ConversationList from './components/ConversationList.vue'
 import ChatWindow from './components/ChatWindow.vue'
+import AuthDialog from './components/AuthDialog.vue'
 
 const store = useImStore()
 const theme = ref<'dark' | 'light'>('light')
@@ -11,15 +12,48 @@ const showServerDialog = ref(false)
 const serverInput = ref('wss://127.0.0.1:9443')
 const serverError = ref('')
 const savingServer = ref(false)
+const showAuthDialog = ref(false)
+const loggedIn = ref(false)
 
 async function checkServerConfig() {
   try {
     const configured = await api.getServerUrl()
-    if (configured === null) showServerDialog.value = true
+    if (configured === null) {
+      showServerDialog.value = true
+      return
+    }
+    await refreshAuthState(configured)
   } catch {
     showServerDialog.value = true
   }
 }
+
+async function refreshAuthState(serverUrl: string) {
+  try {
+    const state = await api.authState()
+    loggedIn.value = state.loggedIn
+    // 离线演示（空地址）无需登录；连接服务端则未登录时弹登录框。
+    if (serverUrl && !state.loggedIn) showAuthDialog.value = true
+  } catch {
+    // 查询失败不阻塞主流程
+  }
+}
+
+// 强制鉴权的服务端会让 bootstrap 失败：出现未授权错误时引导重新登录。
+watch(
+  () => store.error,
+  (value) => {
+    if (value.includes('E_IM_UNAUTHORIZED') || value.includes('E_IM_NOT_FOUND')) {
+      void api
+        .authState()
+        .then((state) => {
+          loggedIn.value = state.loggedIn
+          if (!state.loggedIn && state.serverUrl) showAuthDialog.value = true
+        })
+        .catch(() => {})
+    }
+  },
+)
 
 function openServerDialog() {
   serverInput.value = 'wss://127.0.0.1:9443'
@@ -124,6 +158,9 @@ onUnmounted(() => {
       <footer class="sidebar-footer">
         <span>{{ store.demoMode ? '离线演示模式' : 'WSS 服务端已连接' }}</span>
         <button type="button" class="footer-link" @click="openServerDialog">服务器设置</button>
+        <button type="button" class="footer-link" @click="showAuthDialog = true">
+          {{ loggedIn ? '切换账号' : '登录' }}
+        </button>
         <span>Protobuf · SQLite · WAL · AES-256-GCM</span>
         <a
           class="source-link"
@@ -162,6 +199,8 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+
+  <AuthDialog v-if="showAuthDialog" @close="showAuthDialog = false" />
 </template>
 
 <style scoped>

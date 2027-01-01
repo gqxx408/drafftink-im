@@ -70,6 +70,12 @@ services:
       REDIS_URL: redis://redis:6379
       IM_TLS_CERT_PEM: ${IM_TLS_CERT_PEM:-}
       IM_TLS_KEY_PEM: ${IM_TLS_KEY_PEM:-}
+      # 登录鉴权：设置 IM_AUTH_SECRET 后强制登录；留空为兼容模式（仅本地开发）。
+      IM_AUTH_SECRET: ${IM_AUTH_SECRET:-}
+      IM_BOOTSTRAP_USER: ${IM_BOOTSTRAP_USER:-}
+      IM_BOOTSTRAP_PASSWORD: ${IM_BOOTSTRAP_PASSWORD:-}
+      IM_BOOTSTRAP_NAME: ${IM_BOOTSTRAP_NAME:-}
+      IM_BOOTSTRAP_ROLE: ${IM_BOOTSTRAP_ROLE:-teacher}
     ports:
       - "${IM_PORT:-9443}:9443"
       - "${IM_ADMIN_PORT:-9444}:9444"
