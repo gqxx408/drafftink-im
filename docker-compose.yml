@@ -75,6 +75,8 @@ services:
       IM_BOOTSTRAP_PASSWORD: ${IM_BOOTSTRAP_PASSWORD:-}
       IM_BOOTSTRAP_NAME: ${IM_BOOTSTRAP_NAME:-}
       IM_BOOTSTRAP_ROLE: ${IM_BOOTSTRAP_ROLE:-teacher}
+      # 组织架构通讯录：指向 OrgSnapshot JSON（可参考 deploy/org.example.json）。
+      IM_BOOTSTRAP_ORG: ${IM_BOOTSTRAP_ORG:-}
       # 对象存储：凭据只留在服务端，由服务端签发短期预签名 URL（ObjectGrant）。
       IM_OBJECT_ENDPOINT: ${IM_OBJECT_ENDPOINT:-http://minio:9000}
       IM_OBJECT_BUCKET: ${IM_OBJECT_BUCKET:-im-attachments}

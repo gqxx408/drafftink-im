@@ -10,7 +10,8 @@ use std::{
 
 use async_trait::async_trait;
 use im_ports::{
-    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind, SessionKey,
+    Conversation, ConversationKind, ImError, Message, MessageStatus, OrgSnapshot, ReceiptKind,
+    SessionKey,
 };
 use im_protocol::{error_frame, push_message_frame, push_receipt_frame, Cmd, Frame, PbMessage};
 use tokio::sync::mpsc;
@@ -94,6 +95,16 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
     /// 读取已登记的对象密钥；未登记（旧对象）返回 None。
     async fn object_key(&self, _object_key: &str) -> Result<Option<Vec<u8>>, ImError> {
         Ok(None)
+    }
+
+    /// 组织架构快照；默认空实现兼容自定义 store。
+    async fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        Ok(OrgSnapshot::default())
+    }
+
+    /// 幂等导入组织架构（学校/年级/班级/成员），供容器按学籍初始化。
+    async fn ensure_org(&self, _snapshot: &OrgSnapshot) -> Result<(), ImError> {
+        Err(ImError::invalid_argument("org"))
     }
 
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
@@ -408,6 +419,8 @@ struct InMemoryInner {
     join_seqs: HashMap<(String, String), i64>,
     object_refs: HashSet<(String, String)>,
     object_keys: HashMap<String, Vec<u8>>,
+    org_units: Vec<im_ports::OrgUnit>,
+    org_members: Vec<im_ports::OrgMember>,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +870,35 @@ impl ServerStore for InMemoryStore {
     async fn object_key(&self, object_key: &str) -> Result<Option<Vec<u8>>, ImError> {
         let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
         Ok(inner.object_keys.get(object_key).cloned())
+    }
+
+    async fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        Ok(OrgSnapshot {
+            units: inner.org_units.clone(),
+            members: inner.org_members.clone(),
+        })
+    }
+
+    async fn ensure_org(&self, snapshot: &OrgSnapshot) -> Result<(), ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        for unit in &snapshot.units {
+            if !inner
+                .org_units
+                .iter()
+                .any(|existing| existing.unit_id == unit.unit_id)
+            {
+                inner.org_units.push(unit.clone());
+            }
+        }
+        for member in &snapshot.members {
+            if !inner.org_members.iter().any(|existing| {
+                existing.unit_id == member.unit_id && existing.user_id == member.user_id
+            }) {
+                inner.org_members.push(member.clone());
+            }
+        }
+        Ok(())
     }
 
     async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {
@@ -1378,5 +1420,27 @@ mod tests {
         let alice_keys = store.session_keys("alice").await.unwrap();
         assert_eq!(alice_keys.last().unwrap().epoch, 3);
         assert!(alice_keys.last().unwrap().is_current);
+    }
+
+    #[tokio::test]
+    async fn org_snapshot_is_idempotent() {
+        let store = InMemoryStore::default();
+        let snapshot = OrgSnapshot {
+            units: vec![im_ports::OrgUnit {
+                unit_id: "class_31".into(),
+                name: "三年级一班".into(),
+                parent_id: Some("grade_3".into()),
+                kind: "class".into(),
+            }],
+            members: vec![im_ports::OrgMember {
+                unit_id: "class_31".into(),
+                user_id: "teacher_1".into(),
+                display_name: "王老师".into(),
+                role: "teacher".into(),
+            }],
+        };
+        store.ensure_org(&snapshot).await.unwrap();
+        store.ensure_org(&snapshot).await.unwrap();
+        assert_eq!(store.org_snapshot().await.unwrap(), snapshot);
     }
 }

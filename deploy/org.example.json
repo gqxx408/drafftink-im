@@ -1,0 +1,14 @@
+{
+  "units": [
+    { "unitId": "school_1", "name": "示例小学", "parentId": null, "kind": "school" },
+    { "unitId": "grade_3", "name": "三年级", "parentId": "school_1", "kind": "grade" },
+    { "unitId": "class_31", "name": "三年级一班", "parentId": "grade_3", "kind": "class" },
+    { "unitId": "group_chinese", "name": "语文教研组", "parentId": "school_1", "kind": "group" }
+  ],
+  "members": [
+    { "unitId": "school_1", "userId": "teacher_1", "displayName": "王老师", "role": "teacher" },
+    { "unitId": "class_31", "userId": "student_9", "displayName": "学生 9", "role": "student" },
+    { "unitId": "class_31", "userId": "parent_9", "displayName": "学生 9 家长", "role": "parent" },
+    { "unitId": "group_chinese", "userId": "teacher_1", "displayName": "王老师", "role": "teacher" }
+  ]
+}

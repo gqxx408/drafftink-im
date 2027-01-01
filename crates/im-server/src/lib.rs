@@ -437,6 +437,14 @@ async fn handle_connection(
                                     Err(err) => send_frame(error_frame(err.code())),
                                 }
                             }
+                            Cmd::ListOrg => match state.store().org_snapshot().await {
+                                Ok(snapshot) => send_frame(Frame {
+                                    cmd: Cmd::ListOrgAck as i32,
+                                    payload: serde_json::to_vec(&snapshot).unwrap_or_default(),
+                                    ..Default::default()
+                                }),
+                                Err(err) => send_frame(error_frame(err.code())),
+                            },
                             Cmd::ObjectGrant => {
                                 // 对象授权复用已绑定身份（严格模式下上面已校验 sender_id）。
                                 let user = identity.clone().unwrap_or_else(|| frame.sender_id.clone());

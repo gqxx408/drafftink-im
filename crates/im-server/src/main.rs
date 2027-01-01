@@ -1,6 +1,8 @@
 use std::{env, error::Error, net::SocketAddr, sync::Arc};
 
-use im_server::{admin, serve, AuthConfig, ObjectPresigner, PgRedisStore, ServerState};
+use im_server::{
+    admin, serve, store::ServerStore, AuthConfig, ObjectPresigner, PgRedisStore, ServerState,
+};
 use im_storage_object::S3ObjectStore;
 use tokio::net::TcpListener;
 
@@ -34,6 +36,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("[im-server] backend: PostgreSQL + Redis");
             let store = Arc::new(PgRedisStore::connect(&database_url, &redis_url).await?);
             bootstrap_user(store.as_ref()).await;
+            bootstrap_org(store.as_ref()).await;
             let mut state = ServerState::with_auth(store, im_server_uuid(), auth.clone());
             if let Some(presigner) = object_presigner {
                 state = state.with_object_presigner(presigner);
@@ -90,6 +93,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 fn im_server_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// 组织架构幂等导入：`IM_BOOTSTRAP_ORG` 指向 OrgSnapshot JSON 文件
+/// （`{ "units": [...], "members": [...] }`），便于按学籍/组织架构初始化通讯录。
+async fn bootstrap_org(store: &PgRedisStore) {
+    let Some(path) = env::var("IM_BOOTSTRAP_ORG")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    else {
+        return;
+    };
+    match std::fs::read_to_string(path.trim()) {
+        Ok(json) => match serde_json::from_str::<im_ports::OrgSnapshot>(&json) {
+            Ok(snapshot) => match store.ensure_org(&snapshot).await {
+                Ok(()) => println!(
+                    "[im-server] org bootstrap ready: {} units, {} members",
+                    snapshot.units.len(),
+                    snapshot.members.len()
+                ),
+                Err(_) => eprintln!("[im-server] org bootstrap failed"),
+            },
+            Err(_) => eprintln!("[im-server] org bootstrap: invalid OrgSnapshot JSON"),
+        },
+        Err(_) => eprintln!("[im-server] org bootstrap: cannot read {}", path.trim()),
+    }
 }
 
 /// 服务端对象存储预签名器：仅当 `IM_OBJECT_ENDPOINT` 等变量齐全时启用。

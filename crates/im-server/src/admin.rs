@@ -254,6 +254,7 @@ pub async fn serve(
         .route("/api/messages", get(messages))
         .route("/api/routes", get(routes))
         .route("/api/users", get(list_users).post(create_user))
+        .route("/api/org", get(get_org))
         .with_state(admin.clone())
         .layer(middleware::from_fn_with_state(admin, require_auth));
 
@@ -339,4 +340,16 @@ async fn list_users(
             .map(|user| serde_json::json!({ "userId": user }))
             .collect(),
     ))
+}
+
+async fn get_org(
+    State(admin): State<AdminState>,
+) -> Result<Json<im_ports::OrgSnapshot>, (StatusCode, String)> {
+    let snapshot = admin
+        .state
+        .store()
+        .org_snapshot()
+        .await
+        .map_err(api_error)?;
+    Ok(Json(snapshot))
 }

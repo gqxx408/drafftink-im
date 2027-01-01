@@ -8,7 +8,7 @@ use im_ports::{ImError, KeyStore, MessageBatchEvent, ObjectStore, ReceiptKind, T
 use im_protocol::{frame_cmd, Cmd};
 use im_storage_object::{LocalCipherObjectStore, PresignedObjectStore};
 use im_storage_sqlite::SqliteMessageStore;
-use im_transport::{LoopbackTransport, TlsOptions, WsTransport};
+use im_transport::{ConnectionState, LoopbackTransport, TlsOptions, WsTransport};
 use tauri::{AppHandle, Builder, Emitter, Manager};
 
 mod commands;
@@ -98,7 +98,8 @@ pub fn run() {
             if let Some(ws) = ws_transport.clone() {
                 service = service
                     .with_group_admin(ws.clone())
-                    .with_conversation_catalog(ws);
+                    .with_conversation_catalog(ws.clone())
+                    .with_org_directory(ws);
             }
             if let Some(ks) = key_store.clone() {
                 service = service.with_key_store(ks);
@@ -130,6 +131,8 @@ pub fn run() {
             commands::leave_group,
             commands::group_members,
             commands::list_users,
+            commands::org_directory,
+            commands::open_single_chat,
             commands::list_conversations,
             commands::list_messages,
             commands::sync_conversation,
@@ -150,11 +153,56 @@ pub fn run() {
         .expect("failed to run tauri application");
 }
 
-/// 服务端推送帧 -> 本地落库 -> emit 给 Vue 的桥接线程。
+/// 连接恢复后的离线补拉：同步会话目录与会话密钥，并逐会话按 cursor 拉增量。
+/// 拉取到的消息按 silent=true 落库并 emit，避免离线期间堆积消息重复提醒。
+fn catch_up_after_reconnect(app: &AppHandle, service: &Arc<state::AppService>) {
+    if service.sync_conversations().is_ok() {
+        if let Some(app_state) = app.try_state::<state::AppState>() {
+            let _ = commands::sync_session_keys(&app_state);
+        }
+        if let Ok(conversations) = service.list_conversations() {
+            for conv in conversations {
+                if let Ok(fresh) = service.sync(&conv.conv_id, 100) {
+                    if !fresh.is_empty() {
+                        let _ = app.emit(
+                            commands::EVENT_MESSAGE,
+                            MessageBatchEvent {
+                                conv_id: conv.conv_id.clone(),
+                                messages: fresh,
+                                silent: true,
+                            },
+                        );
+                    }
+                }
+            }
+            if let Ok(conversations) = service.list_conversations() {
+                let _ = app.emit(commands::EVENT_CONVERSATIONS, conversations);
+            }
+        }
+    }
+}
+
+/// 服务端推送帧与连接状态 -> 本地落库 -> emit 给 Vue 的桥接线程。
 fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<WsTransport>) {
     std::thread::Builder::new()
         .name("im-push-worker".to_owned())
         .spawn(move || loop {
+            match ws.try_recv_connection() {
+                Some(ConnectionState::Connected) => {
+                    let _ = app.emit(
+                        commands::EVENT_CONNECTION,
+                        commands::ConnectionStateDto { connected: true },
+                    );
+                    catch_up_after_reconnect(&app, &service);
+                }
+                Some(ConnectionState::Disconnected) => {
+                    let _ = app.emit(
+                        commands::EVENT_CONNECTION,
+                        commands::ConnectionStateDto { connected: false },
+                    );
+                }
+                None => {}
+            }
             match ws.try_recv_push() {
                 Some(frame) => match frame_cmd(&frame) {
                     Cmd::PushMessage => {

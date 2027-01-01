@@ -3,10 +3,12 @@ import { onMounted, onUnmounted, ref, watch } from 'vue'
 import * as api from './api'
 import { useImStore } from './stores/im'
 import ConversationList from './components/ConversationList.vue'
+import OrgDirectory from './components/OrgDirectory.vue'
 import ChatWindow from './components/ChatWindow.vue'
 import AuthDialog from './components/AuthDialog.vue'
 
 const store = useImStore()
+const activeTab = ref<'chats' | 'contacts'>('chats')
 const theme = ref<'dark' | 'light'>('light')
 const showServerDialog = ref(false)
 const serverInput = ref('wss://127.0.0.1:9443')
@@ -92,6 +94,11 @@ function toggleTheme() {
   applyTheme(theme.value === 'dark' ? 'light' : 'dark')
 }
 
+async function openChatFromDirectory(convId: string) {
+  activeTab.value = 'chats'
+  await store.selectConversation(convId)
+}
+
 onMounted(() => {
   const saved = localStorage.getItem('drafftink-im-theme')
   applyTheme(saved === 'dark' ? 'dark' : 'light')
@@ -109,12 +116,22 @@ onUnmounted(() => {
   <div class="app-shell">
     <nav class="rail" aria-label="主导航">
       <img class="rail-logo" src="./assets/app-icon.png" alt="校本 IM" />
-      <div class="rail-btn active" title="消息">
+      <div
+        class="rail-btn"
+        :class="{ active: activeTab === 'chats' }"
+        title="消息"
+        @click="activeTab = 'chats'"
+      >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M21 11.5a8.4 8.4 0 0 1-9 8.4 9.1 9.1 0 0 1-4-.9L3 21l1.9-4.8A8.4 8.4 0 0 1 12 3.1a8.4 8.4 0 0 1 9 8.4Z" />
         </svg>
       </div>
-      <div class="rail-btn" title="通讯录（即将支持）">
+      <div
+        class="rail-btn"
+        :class="{ active: activeTab === 'contacts' }"
+        title="通讯录"
+        @click="activeTab = 'contacts'"
+      >
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
           <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
           <circle cx="9" cy="7" r="4" />
@@ -144,7 +161,7 @@ onUnmounted(() => {
 
     <aside class="sidebar">
       <header class="brand">
-        <div class="brand-title">消息</div>
+        <div class="brand-title">{{ activeTab === 'chats' ? '消息' : '通讯录' }}</div>
         <div class="brand-sub">家校沟通 · 安全可信</div>
       </header>
 
@@ -153,10 +170,13 @@ onUnmounted(() => {
         <span>当前身份：{{ store.me || '加载中…' }}</span>
       </div>
 
-      <ConversationList />
+      <ConversationList v-if="activeTab === 'chats'" />
+      <OrgDirectory v-else @open-chat="openChatFromDirectory" />
 
       <footer class="sidebar-footer">
-        <span>{{ store.demoMode ? '离线演示模式' : 'WSS 服务端已连接' }}</span>
+        <span>
+          {{ store.demoMode ? '离线演示模式' : store.connected ? 'WSS 服务端已连接' : '连接中断 · 自动重连中' }}
+        </span>
         <button type="button" class="footer-link" @click="openServerDialog">服务器设置</button>
         <button type="button" class="footer-link" @click="showAuthDialog = true">
           {{ loggedIn ? '切换账号' : '登录' }}

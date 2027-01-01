@@ -1,7 +1,6 @@
 <!--
-  建群 / 邀请成员弹窗：群名 + 成员勾选 + 自定义成员 ID。
-  成员候选来自服务端已知用户列表（IM_OBJECT 之外的用户管理服务尚未接入），
-  因此同时允许手动输入用户 ID，便于按学籍/组织架构同步前的真实使用。
+  建群 / 邀请成员弹窗：群名 + 按组织架构/已知用户勾选成员 + 自定义 ID。
+  候选优先展示服务端组织架构中的姓名与所属班级，并支持按姓名/ID 搜索。
 -->
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
@@ -19,21 +18,47 @@ const store = useImStore()
 const title = ref('')
 const selected = ref<string[]>([])
 const customId = ref('')
+const keyword = ref('')
 const localError = ref('')
 
 const isCreate = computed(() => props.mode === 'create')
 const existingMembers = computed(() =>
   isCreate.value ? [] : (store.groupMembersByConv[props.convId ?? ''] ?? []),
 )
+const unitNames = computed(() => {
+  const map: Record<string, string> = {}
+  for (const unit of store.org.units) map[unit.unitId] = unit.name
+  return map
+})
 const candidates = computed(() => {
-  const ids = new Set<string>([...store.users, ...store.mentionCandidates])
-  for (const id of existingMembers.value) ids.delete(id)
-  ids.delete(store.me)
-  return Array.from(ids).sort()
+  const byId = new Map<string, { id: string; label: string; unit: string }>()
+  for (const id of [...store.users, ...store.mentionCandidates]) {
+    byId.set(id, { id, label: id, unit: '' })
+  }
+  for (const member of store.org.members) {
+    byId.set(member.userId, {
+      id: member.userId,
+      label: member.displayName || member.userId,
+      unit: unitNames.value[member.unitId] ?? '',
+    })
+  }
+  for (const id of existingMembers.value) byId.delete(id)
+  byId.delete(store.me)
+  const needle = keyword.value.trim().toLowerCase()
+  return Array.from(byId.values())
+    .filter((item) =>
+      !needle
+        ? true
+        : item.id.toLowerCase().includes(needle) ||
+          item.label.toLowerCase().includes(needle) ||
+          item.unit.toLowerCase().includes(needle),
+    )
+    .sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
 })
 
 onMounted(() => {
   void store.refreshUsers()
+  void store.refreshOrg()
   if (!isCreate.value && props.convId) {
     void store.loadGroupMembers(props.convId)
   }
@@ -91,19 +116,27 @@ async function submit() {
 
       <div class="dialog-field">
         <label>选择成员（已选 {{ selected.length }} 人）</label>
+        <NInput
+          v-model:value="keyword"
+          class="candidate-search"
+          placeholder="按姓名、用户 ID 或班级筛选"
+          clearable
+        />
         <div class="candidate-list">
           <button
-            v-for="id in candidates"
-            :key="id"
+            v-for="item in candidates"
+            :key="item.id"
             type="button"
             class="candidate-chip"
-            :class="{ selected: selected.includes(id) }"
-            @click="toggle(id)"
+            :class="{ selected: selected.includes(item.id) }"
+            :title="`${item.label} · ${item.id}${item.unit ? ' · ' + item.unit : ''}`"
+            @click="toggle(item.id)"
           >
-            {{ id }}
+            {{ item.label }}
+            <span v-if="item.unit" class="candidate-unit">{{ item.unit }}</span>
           </button>
           <div v-if="candidates.length === 0" class="candidate-empty">
-            暂无已知用户，可在下方手动输入 ID
+            没有匹配的成员，可在下方手动输入 ID
           </div>
         </div>
       </div>
@@ -239,5 +272,15 @@ async function submit() {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+.candidate-search {
+  margin-bottom: 8px;
+}
+
+.candidate-unit {
+  margin-left: 5px;
+  color: var(--muted);
+  font-size: 10px;
 }
 </style>

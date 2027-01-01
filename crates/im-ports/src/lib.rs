@@ -568,6 +568,47 @@ impl<T: ObjectGrant + ?Sized> ObjectGrant for Arc<T> {
     }
 }
 
+/// 校本组织架构节点（学校 / 年级 / 班级 / 教研组）。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgUnit {
+    pub unit_id: String,
+    pub name: String,
+    pub parent_id: Option<String>,
+    pub kind: String,
+}
+
+/// 组织成员：显示名与角色来自服务端用户目录。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgMember {
+    pub unit_id: String,
+    pub user_id: String,
+    pub display_name: String,
+    pub role: String,
+}
+
+/// 组织快照：通讯录与按组织选人的权威数据源。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct OrgSnapshot {
+    #[serde(default)]
+    pub units: Vec<OrgUnit>,
+    #[serde(default)]
+    pub members: Vec<OrgMember>,
+}
+
+/// 组织架构目录端口；服务端按身份下发，供通讯录与群成员选择。
+pub trait OrgDirectory: Send + Sync {
+    fn org_snapshot(&self) -> Result<OrgSnapshot, ImError>;
+}
+
+impl<T: OrgDirectory + ?Sized> OrgDirectory for Arc<T> {
+    fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        (**self).org_snapshot()
+    }
+}
+
 /// 服务端会话目录端口：按登录身份列出该用户可见的会话，并上报会话成员身份。
 pub trait ConversationCatalog: Send + Sync {
     fn list_server_conversations(&self) -> Result<Vec<Conversation>, ImError>;

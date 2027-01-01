@@ -14,7 +14,7 @@ use std::{
 
 use im_ports::{
     Cipher, ConversationCatalog, GroupAdmin, ImError, Message, MessageStatus, ObjectGrant,
-    ObjectOp, ReceiptKind, Transport,
+    ObjectOp, OrgDirectory, OrgMember, OrgSnapshot, OrgUnit, ReceiptKind, Transport,
 };
 use im_protocol::{frame_cmd, Cmd};
 use im_server::{
@@ -832,4 +832,123 @@ fn pg_redis_wss_join_seq_and_key_rotation() {
         .expect("epoch 3 current");
     assert_eq!(epoch3.epoch, 3);
     assert_ne!(epoch3.key, alice_epoch2.key);
+}
+
+/// 组织架构目录下发与离线消息补拉：
+/// 服务端按学籍导入组织后任何成员可查通讯录；离线期间消息由 PG 保留，
+/// 重连后按 cursor 一次补拉到位。
+#[test]
+fn pg_redis_wss_org_directory_and_offline_catchup() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!("[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run org/catchup test");
+        return;
+    };
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
+    let store = Arc::new(block_on(PgRedisStore::connect(&database_url, &redis_url)).unwrap());
+    let suffix = unique_suffix();
+    let teacher = format!("org_teacher_{suffix}");
+    let student = format!("org_student_{suffix}");
+
+    let snapshot = OrgSnapshot {
+        units: vec![
+            OrgUnit {
+                unit_id: format!("school_{suffix}"),
+                name: "示例小学".into(),
+                parent_id: None,
+                kind: "school".into(),
+            },
+            OrgUnit {
+                unit_id: format!("class_{suffix}"),
+                name: "三年级一班".into(),
+                parent_id: Some(format!("school_{suffix}")),
+                kind: "class".into(),
+            },
+        ],
+        members: vec![
+            OrgMember {
+                unit_id: format!("school_{suffix}"),
+                user_id: teacher.clone(),
+                display_name: "王老师".into(),
+                role: "teacher".into(),
+            },
+            OrgMember {
+                unit_id: format!("class_{suffix}"),
+                user_id: student.clone(),
+                display_name: "学生 9".into(),
+                role: "student".into(),
+            },
+        ],
+    };
+    // 幂等导入两次。
+    block_on(store.ensure_org(&snapshot)).unwrap();
+    block_on(store.ensure_org(&snapshot)).unwrap();
+
+    let store_for_server = store.clone();
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let listener = TcpListener::from_std(listener).unwrap();
+            serve_with_config(listener, ServerState::new(store_for_server), server_config)
+                .await
+                .unwrap();
+        });
+    });
+
+    let connect = |user: &str, device: &str| {
+        WsTransport::connect_with_options(format!("wss://{addr}"), user, device, None, tls.clone())
+            .unwrap()
+    };
+    let client = connect(&teacher, "dev-org-t");
+    // 本地 PG 可能保留历史测试导入的组织；断言本次快照完整包含于服务端目录。
+    let actual = client.org_snapshot().unwrap();
+    for unit in &snapshot.units {
+        assert!(actual.units.contains(unit), "missing unit {unit:?}");
+    }
+    for member in &snapshot.members {
+        assert!(actual.members.contains(member), "missing member {member:?}");
+    }
+    let users = client.list_users().unwrap();
+    assert!(users.contains(&teacher));
+    assert!(users.contains(&student));
+
+    // student 在 teacher 离线期间发送 3 条消息（服务端持久化为权威）。
+    let offline_sender = connect(&student, "dev-org-s");
+    let conv_id = format!("s_{teacher}_{student}");
+    offline_sender.join(&conv_id).unwrap();
+    for i in 0..3i64 {
+        let msg = Message {
+            msg_id: format!("offline-{suffix}-{i}"),
+            conv_id: conv_id.clone(),
+            seq: 0,
+            sender_id: student.clone(),
+            client_msg_id: format!("offline-c-{suffix}-{i}"),
+            msg_type: 1,
+            content: vec![i as u8],
+            status: MessageStatus::Sending,
+            send_at: 100 + i,
+            reply_to: None,
+        };
+        assert_eq!(offline_sender.send_message(&msg).unwrap().seq, i + 1);
+    }
+    drop(offline_sender);
+
+    // teacher 重连后加入并按 cursor=0 一次补齐离线消息。
+    client.join(&conv_id).unwrap();
+    let pulled = client.pull(&conv_id, 0, 100).unwrap();
+    assert_eq!(pulled.len(), 3);
+    assert_eq!(
+        pulled.iter().map(|m| m.seq).collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+    assert!(client.pull(&conv_id, 3, 100).unwrap().is_empty());
 }

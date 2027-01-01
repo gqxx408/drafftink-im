@@ -8,7 +8,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use im_ports::{
-    Conversation, ConversationKind, ImError, Message, MessageStatus, ReceiptKind, SessionKey,
+    Conversation, ConversationKind, ImError, Message, MessageStatus, OrgMember, OrgSnapshot,
+    OrgUnit, ReceiptKind, SessionKey,
 };
 use im_protocol::{decode, encode, error_frame, Cmd, Frame, PbMessage};
 use redis::Client;
@@ -111,6 +112,21 @@ CREATE TABLE IF NOT EXISTS object_keys (
   object_key TEXT PRIMARY KEY,
   key        BYTEA NOT NULL,
   created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS org_units (
+  unit_id    TEXT PRIMARY KEY,
+  name       TEXT NOT NULL,
+  parent_id  TEXT,
+  kind       TEXT NOT NULL DEFAULT 'unit',
+  created_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS org_memberships (
+  unit_id  TEXT NOT NULL REFERENCES org_units(unit_id),
+  user_id  TEXT NOT NULL,
+  role     TEXT NOT NULL DEFAULT 'member',
+  PRIMARY KEY (unit_id, user_id)
 );
 ";
 
@@ -984,7 +1000,8 @@ impl ServerStore for PgRedisStore {
 
     async fn list_users(&self) -> Result<Vec<String>, ImError> {
         let rows: Vec<(String,)> = sqlx::query_as(
-            "SELECT DISTINCT user_id FROM conversation_members \
+            "SELECT user_id FROM users \
+             UNION SELECT DISTINCT user_id FROM conversation_members \
              UNION SELECT DISTINCT sender_id FROM messages ORDER BY 1",
         )
         .fetch_all(&self.pool)
@@ -1153,5 +1170,92 @@ impl ServerStore for PgRedisStore {
                 .await
                 .map_err(|_| ImError::Storage)?;
         Ok(row.map(|(key,)| key))
+    }
+
+    async fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        let unit_rows: Vec<(String, String, Option<String>, String)> =
+            sqlx::query_as("SELECT unit_id, name, parent_id, kind FROM org_units ORDER BY unit_id")
+                .fetch_all(&self.pool)
+                .await
+                .map_err(|_| ImError::Storage)?;
+        let member_rows: Vec<(String, String, String, String)> = sqlx::query_as(
+            "SELECT m.unit_id, m.user_id, COALESCE(u.display_name, m.user_id), m.role
+               FROM org_memberships m
+               LEFT JOIN users u ON u.user_id = m.user_id
+              ORDER BY m.unit_id, m.user_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(OrgSnapshot {
+            units: unit_rows
+                .into_iter()
+                .map(|(unit_id, name, parent_id, kind)| OrgUnit {
+                    unit_id,
+                    name,
+                    parent_id,
+                    kind,
+                })
+                .collect(),
+            members: member_rows
+                .into_iter()
+                .map(|(unit_id, user_id, display_name, role)| OrgMember {
+                    unit_id,
+                    user_id,
+                    display_name,
+                    role,
+                })
+                .collect(),
+        })
+    }
+
+    async fn ensure_org(&self, snapshot: &OrgSnapshot) -> Result<(), ImError> {
+        let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
+        for unit in &snapshot.units {
+            sqlx::query(
+                "INSERT INTO org_units (unit_id, name, parent_id, kind, created_at)
+                 VALUES ($1, $2, $3, $4, $5)
+                 ON CONFLICT (unit_id) DO UPDATE SET
+                   name = excluded.name, parent_id = excluded.parent_id, kind = excluded.kind",
+            )
+            .bind(&unit.unit_id)
+            .bind(&unit.name)
+            .bind(&unit.parent_id)
+            .bind(&unit.kind)
+            .bind(now_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        }
+        for member in &snapshot.members {
+            // 目录导入只建立档案与展示名；口令由 IM_BOOTSTRAP_USER 或管理台单独设置。
+            // 空 salt/hash 使得无法用空口令登录（verify_login 必然返回 Unauthorized）。
+            sqlx::query(
+                "INSERT INTO users (user_id, display_name, password_salt, password_hash, role, created_at)
+                 VALUES ($1, $2, $3, $4, $5, $6)
+                 ON CONFLICT (user_id) DO UPDATE SET display_name = excluded.display_name",
+            )
+            .bind(&member.user_id)
+            .bind(&member.display_name)
+            .bind(Vec::<u8>::new())
+            .bind(Vec::<u8>::new())
+            .bind(&member.role)
+            .bind(now_millis())
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+            sqlx::query(
+                "INSERT INTO org_memberships (unit_id, user_id, role) VALUES ($1, $2, $3)
+                 ON CONFLICT (unit_id, user_id) DO UPDATE SET role = excluded.role",
+            )
+            .bind(&member.unit_id)
+            .bind(&member.user_id)
+            .bind(&member.role)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| ImError::Storage)?;
+        }
+        tx.commit().await.map_err(|_| ImError::Storage)?;
+        Ok(())
     }
 }

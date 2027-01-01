@@ -3,9 +3,11 @@ import { defineStore } from 'pinia'
 import * as api from '../api'
 import type {
   BootstrapDto,
+  ConnectionStateEvent,
   Conversation,
   ForwardItem,
   MessageBatchEvent,
+  OrgSnapshot,
   MessageView,
 } from '../types'
 
@@ -33,8 +35,10 @@ export const useImStore = defineStore('im', () => {
   const activeConvId = ref('')
   const messagesByConv = ref<Record<string, MessageView[]>>({})
   const users = ref<string[]>([])
+  const org = ref<OrgSnapshot>({ units: [], members: [] })
   const groupMembersByConv = ref<Record<string, string[]>>({})
   const loading = ref(false)
+  const connected = ref(false)
   const busy = ref(false)
   const error = ref('')
   const messageSearch = ref('')
@@ -45,7 +49,10 @@ export const useImStore = defineStore('im', () => {
   )
   const messages = computed(() => messagesByConv.value[activeConvId.value] ?? [])
   const mentionCandidates = computed(() => {
-    const ids = new Set<string>(users.value)
+    const ids = new Set<string>([
+      ...users.value,
+      ...org.value.members.map((member) => member.userId),
+    ])
     for (const list of Object.values(messagesByConv.value)) {
       for (const message of list) ids.add(message.senderId)
     }
@@ -67,6 +74,7 @@ export const useImStore = defineStore('im', () => {
 
   let unlistenMessages: (() => void) | undefined
   let unlistenConversations: (() => void) | undefined
+  let unlistenConnection: (() => void) | undefined
 
   function applyBatch(event: MessageBatchEvent) {
     const current = messagesByConv.value[event.convId] ?? []
@@ -106,6 +114,7 @@ export const useImStore = defineStore('im', () => {
       }
       await markRead(boot.activeConvId)
       await refreshUsers()
+      await refreshOrg()
     } catch (err) {
       error.value = errorText(err)
     } finally {
@@ -119,9 +128,8 @@ export const useImStore = defineStore('im', () => {
     error.value = ''
     replyingTo.value = null
     try {
-      if ((messagesByConv.value[convId] ?? []).length === 0) {
-        await reloadMessages(convId)
-      }
+      // 切换会话时按 cursor 补拉离线增量（服务端只返回 join_seq 之后的消息）。
+      await api.syncConversation(convId, 100)
       await markRead(convId)
       if (conversations.value.find((c) => c.convId === convId)?.kind === 'group') {
         await loadGroupMembers(convId)
@@ -286,6 +294,14 @@ export const useImStore = defineStore('im', () => {
     }
   }
 
+  async function refreshOrg() {
+    try {
+      org.value = await api.orgDirectory()
+    } catch (err) {
+      error.value = errorText(err)
+    }
+  }
+
   async function loadGroupMembers(convId: string) {
     try {
       groupMembersByConv.value = {
@@ -361,14 +377,20 @@ export const useImStore = defineStore('im', () => {
     return messagesByConv.value[activeConvId.value]?.find((message) => message.msgId === msgId) ?? null
   }
 
+  function applyConnection(state: ConnectionStateEvent) {
+    connected.value = state.connected
+  }
+
   async function startListeners() {
     unlistenMessages = await api.listenMessages(applyBatch)
     unlistenConversations = await api.listenConversations(applyConversations)
+    unlistenConnection = await api.listenConnection(applyConnection)
   }
 
   function stopListeners() {
     unlistenMessages?.()
     unlistenConversations?.()
+    unlistenConnection?.()
   }
 
   return {
@@ -377,7 +399,9 @@ export const useImStore = defineStore('im', () => {
     conversations,
     activeConvId,
     messagesByConv,
+    connected,
     users,
+    org,
     groupMembersByConv,
     loading,
     busy,
@@ -402,6 +426,7 @@ export const useImStore = defineStore('im', () => {
     confirm,
     demoReply,
     refreshUsers,
+    refreshOrg,
     loadGroupMembers,
     createGroup,
     inviteMembers,

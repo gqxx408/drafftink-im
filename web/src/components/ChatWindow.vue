@@ -236,7 +236,7 @@ function onKeydown(event: KeyboardEvent) {
         <div class="chat-title">{{ title }}</div>
         <div class="chat-subtitle">
           {{ kindLabel }} · {{ isGroup && memberCount ? `${memberCount} 人 · ` : ''
-          }}{{ store.demoMode ? '离线演示' : 'WSS 已连接' }}
+          }}{{ store.demoMode ? '离线演示' : store.connected ? 'WSS 已连接' : '连接中断 · 自动重连' }}
         </div>
         <div class="search-row">
           <input
@@ -282,7 +282,9 @@ function onKeydown(event: KeyboardEvent) {
         >
           模拟家长回复
         </NButton>
-        <span v-else class="mode-chip">WSS 已连接</span>
+        <span v-else class="mode-chip" :class="{ offline: !store.connected }">
+          {{ store.connected ? 'WSS 已连接' : '连接中' }}
+        </span>
       </div>
     </header>
 
@@ -683,5 +685,10 @@ function onKeydown(event: KeyboardEvent) {
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--muted);
+}
+
+.mode-chip.offline {
+  color: var(--danger);
+  background: rgba(255, 107, 107, 0.12);
 }
 </style>

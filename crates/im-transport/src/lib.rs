@@ -14,8 +14,8 @@ use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{
     Ack, Cipher, ConvId, Conversation, ConversationCatalog, GroupAdmin, GroupInfo, ImError,
-    Message, MessageStatus, ObjectGrant, ObjectGrantReply, ObjectOp, ReceiptKind, Seq, SessionKey,
-    Transport, UserId,
+    Message, MessageStatus, ObjectGrant, ObjectGrantReply, ObjectOp, OrgDirectory, OrgSnapshot,
+    ReceiptKind, Seq, SessionKey, Transport, UserId,
 };
 use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
 use rustls::ClientConfig;
@@ -202,11 +202,19 @@ struct Request {
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Pending = (Cmd, std_mpsc::SyncSender<Result<Frame, ImError>>);
 
+/// WSS 连接状态变化；组装层据此驱动真实连接指示与重连后离线补拉。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connected,
+    Disconnected,
+}
+
 pub struct WsTransport {
     tx: mpsc::UnboundedSender<Request>,
     user_id: String,
     device_id: String,
     push_rx: Mutex<Option<std_mpsc::Receiver<Frame>>>,
+    state_rx: Mutex<Option<std_mpsc::Receiver<ConnectionState>>>,
 }
 
 impl WsTransport {
@@ -245,6 +253,7 @@ impl WsTransport {
         let client_config = tls::build_client_config(&tls)?;
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
         let (push_tx, push_rx) = std_mpsc::channel::<Frame>();
+        let (state_tx, state_rx) = std_mpsc::channel::<ConnectionState>();
         let push_tx_for_loop = push_tx.clone();
         std::thread::Builder::new()
             .name("im-ws-client".to_owned())
@@ -253,7 +262,14 @@ impl WsTransport {
                     .enable_all()
                     .build()
                     .expect("failed to build ws runtime");
-                runtime.block_on(client_loop(url, token, client_config, rx, push_tx_for_loop));
+                runtime.block_on(client_loop(
+                    url,
+                    token,
+                    client_config,
+                    rx,
+                    push_tx_for_loop,
+                    state_tx,
+                ));
             })
             .map_err(|_| ImError::Transport)?;
         Ok(Self {
@@ -261,6 +277,7 @@ impl WsTransport {
             user_id,
             device_id,
             push_rx: Mutex::new(Some(push_rx)),
+            state_rx: Mutex::new(Some(state_rx)),
         })
     }
 
@@ -278,6 +295,13 @@ impl WsTransport {
     /// 非阻塞读取服务端主动推送帧；组装层负责落库与 emit。
     pub fn try_recv_push(&self) -> Option<Frame> {
         let guard = self.push_rx.lock().ok()?;
+        let receiver = guard.as_ref()?;
+        receiver.try_recv().ok()
+    }
+
+    /// 非阻塞读取连接状态变化（首次连接、断线、重连）。
+    pub fn try_recv_connection(&self) -> Option<ConnectionState> {
+        let guard = self.state_rx.lock().ok()?;
         let receiver = guard.as_ref()?;
         receiver.try_recv().ok()
     }
@@ -405,6 +429,17 @@ impl GroupAdmin for WsTransport {
         };
         let response = self.rpc(frame, Cmd::ListUsersAck)?;
         Ok(response.users)
+    }
+}
+
+impl OrgDirectory for WsTransport {
+    fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        let frame = Frame {
+            cmd: Cmd::ListOrg as i32,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::ListOrgAck)?;
+        serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)
     }
 }
 
@@ -545,6 +580,7 @@ async fn client_loop(
     config: Arc<ClientConfig>,
     mut rx: mpsc::UnboundedReceiver<Request>,
     push_tx: std_mpsc::Sender<Frame>,
+    state_tx: std_mpsc::Sender<ConnectionState>,
 ) {
     loop {
         if rx.is_closed() {
@@ -552,9 +588,12 @@ async fn client_loop(
         }
         match connect_once(&url, token.as_deref(), config.clone()).await {
             Ok(stream) => {
+                let _ = state_tx.send(ConnectionState::Connected);
                 let _ = run_session(stream, &mut rx, &push_tx).await;
+                let _ = state_tx.send(ConnectionState::Disconnected);
             }
             Err(_) => {
+                let _ = state_tx.send(ConnectionState::Disconnected);
                 tokio::time::sleep(RECONNECT_DELAY).await;
                 continue;
             }

@@ -9,9 +9,9 @@ use im_domain::{group_conv_id, implied_receipts, single_conv_id, unread_count};
 use im_ports::{
     AttachmentPayload, AttachmentRef, AttachmentView, Cipher, Conversation, ConversationCatalog,
     ConversationKind, FileCardPayload, ForwardPayload, ForwardView, GroupAdmin, GroupInfo, ImError,
-    KeyStore, Message, MessageStatus, MessageStore, MessageView, Receipt, ReceiptKind, Transport,
-    UserId, VoicePayload, VoiceRef, WhiteboardCardPayload, MSG_TYPE_FILE_CARD,
-    MSG_TYPE_WHITEBOARD_CARD,
+    KeyStore, Message, MessageStatus, MessageStore, MessageView, OrgDirectory, OrgSnapshot,
+    Receipt, ReceiptKind, Transport, UserId, VoicePayload, VoiceRef, WhiteboardCardPayload,
+    MSG_TYPE_FILE_CARD, MSG_TYPE_WHITEBOARD_CARD,
 };
 use uuid::Uuid;
 
@@ -28,6 +28,7 @@ where
     group_admin: Option<Arc<dyn GroupAdmin>>,
     key_store: Option<Arc<dyn KeyStore>>,
     conversation_catalog: Option<Arc<dyn ConversationCatalog>>,
+    org_directory: Option<Arc<dyn OrgDirectory>>,
     joined_convs: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
@@ -46,6 +47,7 @@ where
             group_admin: None,
             key_store: None,
             conversation_catalog: None,
+            org_directory: None,
             joined_convs: std::sync::Mutex::new(std::collections::HashSet::new()),
         }
     }
@@ -66,6 +68,19 @@ where
     pub fn with_conversation_catalog(mut self, catalog: Arc<dyn ConversationCatalog>) -> Self {
         self.conversation_catalog = Some(catalog);
         self
+    }
+
+    /// 接入组织架构目录（通讯录与按组织选人）。
+    pub fn with_org_directory(mut self, directory: Arc<dyn OrgDirectory>) -> Self {
+        self.org_directory = Some(directory);
+        self
+    }
+
+    pub fn org_snapshot(&self) -> Result<OrgSnapshot, ImError> {
+        match self.org_directory.as_ref() {
+            Some(directory) => directory.org_snapshot(),
+            None => Ok(OrgSnapshot::default()),
+        }
     }
 
     /// 从服务端会话目录同步本账号可见会话：写本地库并按需 join，

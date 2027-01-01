@@ -6,7 +6,9 @@ import type {
   FileCardView,
   ForwardItem,
   GroupInfo,
+  OrgSnapshot,
   AuthState,
+  ConnectionStateEvent,
   MessageBatchEvent,
   MessageView,
   WhiteboardCardView,
@@ -14,6 +16,7 @@ import type {
 
 export const EVENT_MESSAGE = 'im://message'
 export const EVENT_CONVERSATIONS = 'im://conversations'
+export const EVENT_CONNECTION = 'im://connection'
 
 export function authState(): Promise<AuthState> {
   return invoke<AuthState>('auth_state')
@@ -61,6 +64,14 @@ export function groupMembers(convId: string): Promise<string[]> {
 
 export function listUsers(): Promise<string[]> {
   return invoke<string[]>('list_users')
+}
+
+export function orgDirectory(): Promise<OrgSnapshot> {
+  return invoke<OrgSnapshot>('org_directory')
+}
+
+export function openSingleChat(peerId: string, displayName?: string): Promise<string> {
+  return invoke<string>('open_single_chat', { peerId, displayName: displayName ?? null })
 }
 
 export function listMessages(convId: string, limit = 200): Promise<MessageView[]> {
@@ -185,4 +196,8 @@ export function listenMessages(handler: (event: MessageBatchEvent) => void) {
 
 export function listenConversations(handler: (conversations: Conversation[]) => void) {
   return listen<Conversation[]>(EVENT_CONVERSATIONS, (event) => handler(event.payload))
+}
+
+export function listenConnection(handler: (state: ConnectionStateEvent) => void) {
+  return listen<ConnectionStateEvent>(EVENT_CONNECTION, (event) => handler(event.payload))
 }

@@ -18,6 +18,13 @@ use crate::{load_or_create_key, state::AppState};
 
 pub const EVENT_MESSAGE: &str = "im://message";
 pub const EVENT_CONVERSATIONS: &str = "im://conversations";
+pub const EVENT_CONNECTION: &str = "im://connection";
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConnectionStateDto {
+    pub connected: bool,
+}
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -331,6 +338,37 @@ pub fn group_members(
 #[tauri::command]
 pub fn list_users(state: State<'_, AppState>) -> Result<Vec<String>, ErrorPayload> {
     state.service.list_users().map_err(Into::into)
+}
+
+/// 组织架构与通讯录快照；支持按班级/教研组选人建群与发起单聊。
+#[tauri::command]
+pub fn org_directory(state: State<'_, AppState>) -> Result<im_ports::OrgSnapshot, ErrorPayload> {
+    state.service.org_snapshot().map_err(Into::into)
+}
+
+/// 从通讯录发起单聊：先写本地会话并 join，再同步服务端会话目录。
+#[tauri::command]
+pub fn open_single_chat(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    peer_id: String,
+    display_name: Option<String>,
+) -> Result<String, ErrorPayload> {
+    let peer_id = peer_id.trim();
+    if peer_id.is_empty() || peer_id == state.service.me() {
+        return Err(ImError::invalid_argument("peer_id").into());
+    }
+    let title = display_name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| peer_id.to_owned());
+    let conv = state.service.ensure_single_conversation(peer_id, &title)?;
+    if let Some(ws) = state.ws_transport.as_ref() {
+        ws.join(&conv.conv_id)?;
+    }
+    let conversations = state.service.sync_conversations()?;
+    app.emit(EVENT_CONVERSATIONS, conversations)
+        .map_err(|_| emit_failure())?;
+    Ok(conv.conv_id)
 }
 
 #[tauri::command]

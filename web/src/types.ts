@@ -103,6 +103,10 @@ export interface MessageBatchEvent {
   silent: boolean
 }
 
+export interface ConnectionStateEvent {
+  connected: boolean
+}
+
 export interface GroupInfo {
   convId: string
   title: string
@@ -116,6 +120,25 @@ export interface BootstrapDto {
   demoMode: boolean
   conversations: Conversation[]
   messages: MessageView[]
+}
+
+export interface OrgUnit {
+  unitId: string
+  name: string
+  parentId: string | null
+  kind: string
+}
+
+export interface OrgMember {
+  unitId: string
+  userId: string
+  displayName: string
+  role: string
+}
+
+export interface OrgSnapshot {
+  units: OrgUnit[]
+  members: OrgMember[]
 }
 
 export interface AuthState {

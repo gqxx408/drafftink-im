@@ -113,6 +113,7 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 | `IM_AUTH_SECRET` | 空 | 服务端令牌签名密钥；设置后强制登录鉴权，未设置进入兼容模式（信任自报身份，仅限本地开发） |
 | `IM_AUTH_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期（秒） |
 | `IM_BOOTSTRAP_USER` / `IM_BOOTSTRAP_PASSWORD` | 空 | 服务端启动时幂等开户；配合 `IM_BOOTSTRAP_NAME` / `IM_BOOTSTRAP_ROLE`（默认 `teacher`） |
+| `IM_BOOTSTRAP_ORG` | 空 | 组织架构 JSON 文件路径（`{units, members}`，参考 `deploy/org.example.json`），服务端启动时幂等导入学校/年级/班级与成员 |
 | `IM_OBJECT_ENDPOINT` | 空 | **服务端** S3/MinIO/Silo 端点；设置后启用预签名授权（客户端不读该变量） |
 | `IM_OBJECT_BUCKET` | 空 | **服务端** 对象存储桶名 |
 | `IM_OBJECT_ACCESS_KEY` / `IM_OBJECT_SECRET_KEY` | 空 | **服务端** 对象存储凭据（不再下发给客户端） |
@@ -135,6 +136,8 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 对象授权：`ObjectGrant(28)`（payload `{op:"put"|"get"|"delete"|"refer", convId, objectKey}`）→ `ObjectGrantAck(29)`（payload `{url, expiresIn}`；`refer` 返回空 url）。对象键必须为 `conv/{convId}/{kind}/{name}`：put/delete 仅限对象所属会话成员且前缀匹配；get 允许所属会话成员或已通过 `refer` 登记的目标会话成员；`refer` 由能读该对象且属于目标会话的成员发起。服务端未配置对象存储时返回 `E_IM_STORAGE`（失败关闭）。
 
 会话目录：`ListConversations(30)` → `ListConversationsAck(31)`（payload 为 `Conversation[]` JSON，仅返回当前绑定身份所属会话）；建群/邀请成功后服务端向新成员在线设备推 `PushConversations(32)`，客户端据此同步目录、`Join` 并 `KeySync`。启用 `KeyStore` 时缺会话密钥会直接返回 `E_IM_CRYPTO` 拒绝发送，不静默回退全局密钥。
+
+组织架构：`ListOrg(33)` → `ListOrgAck(34)`（payload 为 `OrgSnapshot` JSON：`{units:[{unitId,name,parentId,kind}], members:[{unitId,userId,displayName,role}]}`），供桌面通讯录、按组织选人建群与 @ 候选；管理台 `GET /api/org` 同口径。断线重连时客户端自动 `sync_conversations` + `KeySync` + 逐会话按 cursor 补拉离线消息，并通过 `im://connection` 更新真实连接状态。
 
 ### 安全模型
 
