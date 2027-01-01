@@ -1016,9 +1016,9 @@ impl ServerStore for PgRedisStore {
 
     async fn session_keys(&self, user_id: &str) -> Result<Vec<SessionKey>, ImError> {
         let mut tx = self.pool.begin().await.map_err(|_| ImError::Storage)?;
-        // 多端/多实例首次 KeySync 可能同时发现缺密钥；事务级 advisory lock
-        // 串行化“检查缺失 + 生成”，配合 ON CONFLICT DO NOTHING 兜底防止主键冲突。
-        sqlx::query("SELECT pg_advisory_xact_lock(884202)")
+        // 与 schema 初始化共用同一事务级 advisory lock，避免多实例/并发测试
+        // 在 DDL 与首次密钥生成之间产生锁竞争；配合 ON CONFLICT 兜底。
+        sqlx::query("SELECT pg_advisory_xact_lock(884201)")
             .execute(&mut *tx)
             .await
             .map_err(|_| ImError::Storage)?;
@@ -1034,25 +1034,33 @@ impl ServerStore for PgRedisStore {
         .await
         .map_err(|_| ImError::Storage)?;
 
-        let missing: Vec<(String,)> = sqlx::query_as(
-            "SELECT cm.conv_id FROM conversation_members cm
-             LEFT JOIN conversation_keys k ON k.conv_id = cm.conv_id
-             WHERE cm.user_id = $1 AND k.conv_id IS NULL
-             ORDER BY cm.conv_id",
+        // 为每个缺少“当前有效密钥”的成员会话补齐：旧会话补 epoch=1，
+        // 已有退役版本则取 max(epoch)+1，避免覆盖历史版本。
+        let missing: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT cm.conv_id, COALESCE(MAX(k.epoch), 0) + 1 AS next_epoch
+               FROM conversation_members cm
+               LEFT JOIN conversation_keys k ON k.conv_id = cm.conv_id
+              WHERE cm.user_id = $1
+                AND NOT EXISTS (
+                  SELECT 1 FROM conversation_keys kc
+                   WHERE kc.conv_id = cm.conv_id AND kc.until_seq IS NULL
+                )
+              GROUP BY cm.conv_id
+              ORDER BY cm.conv_id",
         )
         .bind(user_id)
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| ImError::Storage)?;
-        for (conv_id,) in missing {
-            // 旧会话没有密钥版本时补 epoch=1（from_seq=0，当前有效）。
+        for (conv_id, next_epoch) in missing {
             let key = auth::random_key();
             sqlx::query(
                 "INSERT INTO conversation_keys (conv_id, epoch, key, from_seq, until_seq, created_at)
-                 VALUES ($1, 1, $2, 0, NULL, $3)
+                 VALUES ($1, $2, $3, 0, NULL, $4)
                  ON CONFLICT (conv_id, epoch) DO NOTHING",
             )
             .bind(&conv_id)
+            .bind(next_epoch)
             .bind(key.as_slice())
             .bind(now_millis())
             .execute(&mut *tx)
