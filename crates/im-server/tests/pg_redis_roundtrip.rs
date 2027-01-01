@@ -12,10 +12,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use im_ports::{Cipher, GroupAdmin, ImError, Message, MessageStatus, ReceiptKind, Transport};
-use im_server::{serve, PgRedisStore, ServerState};
-use im_transport::WsTransport;
+use im_ports::{
+    Cipher, GroupAdmin, ImError, Message, MessageStatus, ObjectGrant, ObjectOp, ReceiptKind,
+    Transport,
+};
+use im_server::{self_signed_tls, serve_with_config, PgRedisStore, ServerState};
+use im_transport::{TlsOptions, WsTransport};
 use tokio::net::TcpListener;
+
+/// 生成一次性自签 CA+叶子，返回 (服务端配置, 客户端信任该 CA 的 TLS 选项)。
+fn test_tls() -> (rustls::ServerConfig, TlsOptions) {
+    let bundle = self_signed_tls().unwrap();
+    (bundle.config, TlsOptions::with_ca_pem(bundle.ca_pem))
+}
 
 fn unique_suffix() -> u128 {
     SystemTime::now()
@@ -37,6 +46,7 @@ fn pg_redis_wss_send_pull_receipt_and_route() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
     let db_for_server = database_url.clone();
     let rd_for_server = redis_url.clone();
 
@@ -52,13 +62,17 @@ fn pg_redis_wss_send_pull_receipt_and_route() {
                     .expect("connect PG/Redis"),
             );
             let listener = TcpListener::from_std(listener).unwrap();
-            serve(listener, ServerState::new(store)).await.unwrap();
+            serve_with_config(listener, ServerState::new(store), server_config)
+                .await
+                .unwrap();
         });
     });
 
     let user = "pg_teacher";
     let device = "desktop-pg";
-    let transport = WsTransport::connect(format!("wss://{addr}"), user, device).unwrap();
+    let transport =
+        WsTransport::connect_with_options(format!("wss://{addr}"), user, device, None, tls)
+            .unwrap();
 
     let suffix = unique_suffix();
     let msg = Message {
@@ -127,6 +141,7 @@ fn pg_redis_wss_group_create_invite_and_membership() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
     let db_for_server = database_url.clone();
     let rd_for_server = redis_url.clone();
 
@@ -142,14 +157,36 @@ fn pg_redis_wss_group_create_invite_and_membership() {
                     .expect("connect PG/Redis"),
             );
             let listener = TcpListener::from_std(listener).unwrap();
-            serve(listener, ServerState::new(store)).await.unwrap();
+            serve_with_config(listener, ServerState::new(store), server_config)
+                .await
+                .unwrap();
         });
     });
 
-    let owner = WsTransport::connect(format!("wss://{addr}"), "g_owner", "dev-g-owner").unwrap();
-    let member = WsTransport::connect(format!("wss://{addr}"), "g_member", "dev-g-member").unwrap();
-    let stranger =
-        WsTransport::connect(format!("wss://{addr}"), "g_stranger", "dev-g-stranger").unwrap();
+    let owner = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        "g_owner",
+        "dev-g-owner",
+        None,
+        tls.clone(),
+    )
+    .unwrap();
+    let member = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        "g_member",
+        "dev-g-member",
+        None,
+        tls.clone(),
+    )
+    .unwrap();
+    let stranger = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        "g_stranger",
+        "dev-g-stranger",
+        None,
+        tls,
+    )
+    .unwrap();
 
     let suffix = unique_suffix();
     let info = owner
@@ -222,6 +259,7 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
 
     let store_for_server =
         Arc::new(block_on(PgRedisStore::connect(&database_url, &redis_url)).unwrap());
@@ -242,7 +280,9 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
                     token_ttl_secs: 3600,
                 },
             );
-            serve(listener, state).await.unwrap();
+            serve_with_config(listener, state, server_config)
+                .await
+                .unwrap();
         });
     });
 
@@ -262,25 +302,41 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
             .unwrap();
     });
 
-    let conn_a = WsTransport::connect(format!("wss://{addr}"), &alice, "dev-auth-a").unwrap();
+    let conn_a = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        &alice,
+        "dev-auth-a",
+        None,
+        tls.clone(),
+    )
+    .unwrap();
     let token_a = conn_a.login(&alice, "pw-alice").unwrap();
     assert!(!token_a.is_empty());
 
     // 用 token 重新连接：握手期完成身份绑定（模拟重启后的免密会话）。
-    let conn_a = WsTransport::connect_with_token(
+    let conn_a = WsTransport::connect_with_options(
         format!("wss://{addr}"),
         &alice,
         "dev-auth-a2",
         Some(token_a.clone()),
+        tls.clone(),
     )
     .unwrap();
-    let conn_b = WsTransport::connect(format!("wss://{addr}"), &bob, "dev-auth-b").unwrap();
+    let conn_b = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        &bob,
+        "dev-auth-b",
+        None,
+        tls.clone(),
+    )
+    .unwrap();
     let token_b = conn_b.login(&bob, "pw-bob").unwrap();
-    let conn_b = WsTransport::connect_with_token(
+    let conn_b = WsTransport::connect_with_options(
         format!("wss://{addr}"),
         &bob,
         "dev-auth-b2",
         Some(token_b),
+        tls.clone(),
     )
     .unwrap();
 
@@ -328,7 +384,14 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
     );
 
     // 强制模式：未登录连接冒充 alice 发消息被拒绝。
-    let stranger = WsTransport::connect(format!("wss://{addr}"), &alice, "dev-stranger").unwrap();
+    let stranger = WsTransport::connect_with_options(
+        format!("wss://{addr}"),
+        &alice,
+        "dev-stranger",
+        None,
+        tls,
+    )
+    .unwrap();
     let spoof = Message {
         msg_id: format!("spoof-{suffix}"),
         conv_id: conv_id.clone(),
@@ -343,6 +406,121 @@ fn pg_redis_wss_auth_login_keysync_and_decryption() {
     };
     assert_eq!(
         stranger.send_message(&spoof).unwrap_err(),
+        ImError::Unauthorized
+    );
+}
+
+struct TestPresigner;
+
+impl im_server::ObjectPresigner for TestPresigner {
+    fn presign(&self, op: ObjectOp, object_key: &str, expires_in: i64) -> Result<String, ImError> {
+        Ok(format!(
+            "https://objects.test/{op:?}/{object_key}?exp={expires_in}"
+        ))
+    }
+}
+
+/// 端到端验证对象授权：成员可读写本会话前缀，非成员拒绝；
+/// 转发登记（refer）后目标会话成员可读，非成员仍拒绝。凭据只在服务端。
+#[test]
+fn pg_redis_wss_object_grant_enforces_membership_and_refer() {
+    let (Some(database_url), Some(redis_url)) = (
+        std::env::var("IM_TEST_DATABASE_URL").ok(),
+        std::env::var("IM_TEST_REDIS_URL").ok(),
+    ) else {
+        eprintln!("[skip] set IM_TEST_DATABASE_URL and IM_TEST_REDIS_URL to run object grant test");
+        return;
+    };
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (server_config, tls) = test_tls();
+    let db_for_server = database_url.clone();
+    let rd_for_server = redis_url.clone();
+
+    thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async move {
+            let store = Arc::new(
+                PgRedisStore::connect(&db_for_server, &rd_for_server)
+                    .await
+                    .expect("connect PG/Redis"),
+            );
+            let state = ServerState::new(store).with_object_presigner(
+                Arc::new(TestPresigner) as Arc<dyn im_server::ObjectPresigner>
+            );
+            let listener = TcpListener::from_std(listener).unwrap();
+            serve_with_config(listener, state, server_config)
+                .await
+                .unwrap();
+        });
+    });
+
+    let suffix = unique_suffix();
+    let conv_ab = format!("s_og_{suffix}_a_b");
+    let conv_ac = format!("s_og_{suffix}_a_c");
+    let connect = |user: &str, device: &str| {
+        WsTransport::connect_with_options(format!("wss://{addr}"), user, device, None, tls.clone())
+            .unwrap()
+    };
+    let alice = connect("og_alice", "dev-og-a");
+    let bob = connect("og_bob", "dev-og-b");
+    let charlie = connect("og_charlie", "dev-og-c");
+    let mallory = connect("og_mallory", "dev-og-m");
+
+    // 单聊成员：alice+bob 在 conv_ab；alice+charlie 在 conv_ac；mallory 不在其中。
+    alice.join(&conv_ab).unwrap();
+    bob.join(&conv_ab).unwrap();
+    alice.join(&conv_ac).unwrap();
+    charlie.join(&conv_ac).unwrap();
+
+    let key = format!("conv/{conv_ab}/attachments/obj-{suffix}.bin");
+
+    // 成员可申请本会话写入 URL；非成员与越权前缀被拒。
+    let put = alice.grant(ObjectOp::Put, &conv_ab, &key).unwrap();
+    assert!(put
+        .url
+        .contains(&format!("Put/conv/{conv_ab}/attachments/")));
+    assert_eq!(put.expires_in, 300);
+    assert_eq!(
+        mallory.grant(ObjectOp::Put, &conv_ab, &key).unwrap_err(),
+        ImError::Unauthorized
+    );
+    assert_eq!(
+        alice.grant(ObjectOp::Put, &conv_ac, &key).unwrap_err(),
+        ImError::Unauthorized
+    );
+
+    // 同会话成员可读；非成员拒绝。
+    assert!(bob
+        .grant(ObjectOp::Get, &conv_ab, &key)
+        .unwrap()
+        .url
+        .contains("Get/"));
+    assert_eq!(
+        mallory.grant(ObjectOp::Get, &conv_ab, &key).unwrap_err(),
+        ImError::Unauthorized
+    );
+
+    // 转发登记：alice 把对象登记到 conv_ac 后，charlie 可读；mallory 仍拒绝。
+    let refer = alice.grant(ObjectOp::Refer, &conv_ac, &key).unwrap();
+    assert!(refer.url.is_empty());
+    assert!(charlie
+        .grant(ObjectOp::Get, &conv_ab, &key)
+        .unwrap()
+        .url
+        .contains("Get/"));
+    assert_eq!(
+        mallory.grant(ObjectOp::Get, &conv_ab, &key).unwrap_err(),
+        ImError::Unauthorized
+    );
+    // 非成员不能把对象登记到别的会话。
+    assert_eq!(
+        mallory.grant(ObjectOp::Refer, &conv_ac, &key).unwrap_err(),
         ImError::Unauthorized
     );
 }

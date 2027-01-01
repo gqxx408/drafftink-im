@@ -4,7 +4,7 @@
 
 use std::{
     env,
-    fs::File,
+    fs::{self, File},
     io::BufReader,
     sync::{Arc, Mutex},
     time::Duration,
@@ -13,7 +13,6 @@ use std::{
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{ImError, MessageStatus};
 use im_protocol::{decode, encode, error_frame, frame_cmd, Cmd, Frame, PbMessage};
-use rcgen::generate_simple_self_signed;
 use rustls::{
     pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer},
     ServerConfig,
@@ -31,10 +30,12 @@ use tokio_tungstenite::{
 
 pub mod admin;
 pub mod auth;
+pub mod objects;
 pub mod pg_redis;
 pub mod store;
 
 pub use auth::AuthConfig;
+pub use objects::{ObjectGrantRequest, ObjectGrantResponse, ObjectPresigner};
 pub use pg_redis::PgRedisStore;
 pub use store::{InMemoryStore, ServerState};
 
@@ -50,7 +51,11 @@ fn tls_config() -> Result<ServerConfig, ImError> {
         .filter(|value| !value.trim().is_empty());
 
     match (cert_path, key_path) {
-        (Some(cert_path), Some(key_path)) => tls_from_pem(&cert_path, &key_path),
+        (Some(cert_path), Some(key_path)) => {
+            let config = tls_from_pem(&cert_path, &key_path)?;
+            println!("[im-server] tls: loaded PEM certificate from {cert_path}");
+            Ok(config)
+        }
         (None, None) => tls_self_signed(),
         _ => Err(ImError::invalid_argument("tls")),
     }
@@ -77,23 +82,104 @@ fn tls_from_pem(cert_path: &str, key_path: &str) -> Result<ServerConfig, ImError
         .map_err(|_| ImError::Crypto)
 }
 
-/// 本地开发回退：自签证书只包含 localhost，生产不要依赖它。
-fn tls_self_signed() -> Result<ServerConfig, ImError> {
-    let certified =
-        generate_simple_self_signed(vec!["localhost".to_owned()]).map_err(|_| ImError::Crypto)?;
-    let cert = CertificateDer::from(certified.cert.der().to_vec());
-    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()));
-    ServerConfig::builder()
+/// 自签部署材料：一次性 CA + 由 CA 签发的服务器叶子证书。
+pub struct TlsBundle {
+    pub config: ServerConfig,
+    /// CA 证书 PEM：客户端用 `IM_TLS_CA_CERT` 信任它即可通过标准 WebPKI 校验。
+    pub ca_pem: String,
+    /// 叶子证书 DER 的 SHA-256（小写 hex），供 `IM_TLS_CERT_SHA256` 固定。
+    pub leaf_fingerprint_sha256: String,
+}
+
+/// 本地开发/自签回退：生成 CA 与叶子证书（SAN: localhost / 127.0.0.1 / ::1）。
+/// 不再生成无主自签叶子，而是 CA 签发，客户端可用标准校验链验证。
+pub fn self_signed_tls() -> Result<TlsBundle, ImError> {
+    use rcgen::{
+        BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, KeyPair,
+        KeyUsagePurpose,
+    };
+    use sha2::{Digest, Sha256};
+
+    let mut ca_params = CertificateParams::new(Vec::new()).map_err(|_| ImError::Crypto)?;
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Constrained(0));
+    ca_params.key_usages = vec![
+        KeyUsagePurpose::KeyCertSign,
+        KeyUsagePurpose::CrlSign,
+        KeyUsagePurpose::DigitalSignature,
+    ];
+    let ca_key = KeyPair::generate().map_err(|_| ImError::Crypto)?;
+    let ca_cert = ca_params
+        .self_signed(&ca_key)
+        .map_err(|_| ImError::Crypto)?;
+
+    let mut leaf_params = CertificateParams::new(vec![
+        "localhost".to_owned(),
+        "127.0.0.1".to_owned(),
+        "::1".to_owned(),
+    ])
+    .map_err(|_| ImError::Crypto)?;
+    leaf_params.is_ca = IsCa::NoCa;
+    leaf_params.key_usages = vec![
+        KeyUsagePurpose::DigitalSignature,
+        KeyUsagePurpose::KeyEncipherment,
+    ];
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = KeyPair::generate().map_err(|_| ImError::Crypto)?;
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &ca_cert, &ca_key)
+        .map_err(|_| ImError::Crypto)?;
+
+    let leaf_der = leaf_cert.der().clone();
+    let fingerprint = hex::encode(Sha256::digest(leaf_der.as_ref()));
+    let cert = CertificateDer::from(leaf_der.to_vec());
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_key.serialize_der()));
+    let config = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert], key)
-        .map_err(|_| ImError::Crypto)
+        .map_err(|_| ImError::Crypto)?;
+
+    Ok(TlsBundle {
+        config,
+        ca_pem: ca_cert.pem(),
+        leaf_fingerprint_sha256: fingerprint,
+    })
+}
+
+/// 默认自签回退：打印叶子指纹，并可选把 CA PEM 写到 `IM_TLS_CA_OUT` 供客户端信任。
+fn tls_self_signed() -> Result<ServerConfig, ImError> {
+    let bundle = self_signed_tls()?;
+    println!(
+        "[im-server] tls: self-signed CA+leaf, leaf sha256={}",
+        bundle.leaf_fingerprint_sha256
+    );
+    if let Ok(path) = env::var("IM_TLS_CA_OUT") {
+        let path = path.trim();
+        if !path.is_empty() {
+            match fs::write(path, &bundle.ca_pem) {
+                Ok(()) => println!("[im-server] tls: CA certificate written to {path}"),
+                Err(err) => eprintln!("[im-server] tls: cannot write CA to {path}: {err}"),
+            }
+        }
+    }
+    Ok(bundle.config)
 }
 
 // tungstenite 的握手回调签名固定返回 `Response<Option<String>>`（ErrorResponse），
 // 体积由上游协议决定；此处无法改为 Box，故对整个 serve 关闭该 lint。
 #[allow(clippy::result_large_err)]
 pub async fn serve(listener: TcpListener, state: ServerState) -> Result<(), ImError> {
-    let acceptor = TlsAcceptor::from(Arc::new(tls_config()?));
+    let config = tls_config()?;
+    serve_with_config(listener, state, config).await
+}
+
+/// 使用给定 TLS 配置启动服务（测试用真实自签 CA 配置，生产由 `serve` 自动选择）。
+#[allow(clippy::result_large_err)]
+pub async fn serve_with_config(
+    listener: TcpListener,
+    state: ServerState,
+    tls_config: ServerConfig,
+) -> Result<(), ImError> {
+    let acceptor = TlsAcceptor::from(Arc::new(tls_config));
 
     // 订阅本节点频道：其它节点 PUBLISH 的推送帧在这里落到本机连接注册表。
     let subscriber_state = state.clone();
@@ -319,6 +405,18 @@ async fn handle_connection(
                                 Ok(response) => send_frame(response),
                                 Err(err) => send_frame(error_frame(err.code())),
                             },
+                            Cmd::ObjectGrant => {
+                                // 对象授权复用已绑定身份（严格模式下上面已校验 sender_id）。
+                                let user = identity.clone().unwrap_or_else(|| frame.sender_id.clone());
+                                match handle_object_grant(&state, &frame, &user).await {
+                                    Ok(response) => send_frame(Frame {
+                                        cmd: Cmd::ObjectGrantAck as i32,
+                                        payload: serde_json::to_vec(&response).unwrap_or_default(),
+                                        ..Default::default()
+                                    }),
+                                    Err(err) => send_frame(error_frame(err.code())),
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -367,6 +465,22 @@ struct KeyEntry {
 #[derive(serde::Serialize)]
 struct KeySyncPayload {
     keys: Vec<KeyEntry>,
+}
+
+async fn handle_object_grant(
+    state: &ServerState,
+    frame: &Frame,
+    user_id: &str,
+) -> Result<ObjectGrantResponse, ImError> {
+    let request: ObjectGrantRequest = serde_json::from_slice(&frame.payload)
+        .map_err(|_| ImError::invalid_argument("object_grant"))?;
+    objects::authorize_grant(
+        state.store().as_ref(),
+        user_id,
+        &request,
+        state.object_presigner(),
+    )
+    .await
 }
 
 async fn handle_login(

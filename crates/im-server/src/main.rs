@@ -1,6 +1,7 @@
 use std::{env, error::Error, net::SocketAddr, sync::Arc};
 
-use im_server::{admin, serve, AuthConfig, PgRedisStore, ServerState};
+use im_server::{admin, serve, AuthConfig, ObjectPresigner, PgRedisStore, ServerState};
+use im_storage_object::S3ObjectStore;
 use tokio::net::TcpListener;
 
 #[tokio::main]
@@ -23,6 +24,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // 对象存储凭据只留在服务端：客户端通过 ObjectGrant 申请短期预签名 URL。
+    let object_presigner = build_object_presigner();
+
     let database_url = env::var("DATABASE_URL").ok();
     let redis_url = env::var("REDIS_URL").ok();
     let (state, backend) = match (database_url, redis_url) {
@@ -30,23 +34,25 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("[im-server] backend: PostgreSQL + Redis");
             let store = Arc::new(PgRedisStore::connect(&database_url, &redis_url).await?);
             bootstrap_user(store.as_ref()).await;
-            (
-                ServerState::with_auth(store, im_server_uuid(), auth.clone()),
-                "pg_redis",
-            )
+            let mut state = ServerState::with_auth(store, im_server_uuid(), auth.clone());
+            if let Some(presigner) = object_presigner {
+                state = state.with_object_presigner(presigner);
+            }
+            (state, "pg_redis")
         }
         (None, None) => {
             println!(
                 "[im-server] backend: in-memory (set DATABASE_URL + REDIS_URL for persistence)"
             );
-            (
-                ServerState::with_auth(
-                    Arc::new(im_server::InMemoryStore::default()),
-                    im_server_uuid(),
-                    auth.clone(),
-                ),
-                "memory",
-            )
+            let mut state = ServerState::with_auth(
+                Arc::new(im_server::InMemoryStore::default()),
+                im_server_uuid(),
+                auth.clone(),
+            );
+            if let Some(presigner) = object_presigner {
+                state = state.with_object_presigner(presigner);
+            }
+            (state, "memory")
         }
         _ => return Err("DATABASE_URL and REDIS_URL must be set together".into()),
     };
@@ -84,6 +90,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
 fn im_server_uuid() -> String {
     uuid::Uuid::new_v4().to_string()
+}
+
+/// 服务端对象存储预签名器：仅当 `IM_OBJECT_ENDPOINT` 等变量齐全时启用。
+fn build_object_presigner() -> Option<Arc<dyn ObjectPresigner>> {
+    let endpoint = env::var("IM_OBJECT_ENDPOINT")
+        .ok()
+        .filter(|value| !value.trim().is_empty());
+    if endpoint.is_none() {
+        eprintln!(
+            "[im-server] object storage: disabled (set IM_OBJECT_* to enable presigned uploads/downloads)"
+        );
+        return None;
+    }
+    match S3ObjectStore::from_env() {
+        Ok(store) => {
+            match store.ensure_bucket() {
+                Ok(()) => println!("[im-server] object storage: bucket ready"),
+                Err(_) => eprintln!("[im-server] object storage: ensure bucket failed"),
+            }
+            println!("[im-server] object storage: presigned URL grants enabled");
+            Some(Arc::new(store) as Arc<dyn ObjectPresigner>)
+        }
+        Err(_) => {
+            eprintln!("[im-server] object storage: IM_OBJECT_* incomplete, grants disabled");
+            None
+        }
+    }
 }
 
 /// 容器/开发部署的一键开户：IM_BOOTSTRAP_USER + IM_BOOTSTRAP_PASSWORD。

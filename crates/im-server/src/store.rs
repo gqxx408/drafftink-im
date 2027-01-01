@@ -71,6 +71,16 @@ pub trait ServerStore: Send + Sync + std::fmt::Debug {
         Ok(Vec::new())
     }
 
+    /// 转发登记：允许 `conv_id` 的成员读取该对象（对象授权校验用）。
+    async fn add_object_ref(&self, _object_key: &str, _conv_id: &str) -> Result<(), ImError> {
+        Err(ImError::invalid_argument("object_ref"))
+    }
+
+    /// 是否存在某条转发登记使 `user_id` 可读取该对象。
+    async fn object_ref_allows(&self, _object_key: &str, _user_id: &str) -> Result<bool, ImError> {
+        Ok(false)
+    }
+
     /// 控制台只读查询：服务端不解密消息内容。默认空实现，兼容自定义 store。
     async fn list_conversations(&self) -> Result<Vec<Conversation>, ImError> {
         Ok(Vec::new())
@@ -144,6 +154,7 @@ pub struct ServerState {
     pub node_id: String,
     pub registry: Arc<ConnectionRegistry>,
     auth: Arc<AuthConfig>,
+    object_presigner: Option<Arc<dyn crate::objects::ObjectPresigner>>,
 }
 
 impl ServerState {
@@ -157,6 +168,7 @@ impl ServerState {
             node_id: node_id.into(),
             registry: Arc::new(ConnectionRegistry::default()),
             auth: Arc::new(AuthConfig::default()),
+            object_presigner: None,
         }
     }
 
@@ -170,7 +182,21 @@ impl ServerState {
             node_id: node_id.into(),
             registry: Arc::new(ConnectionRegistry::default()),
             auth: Arc::new(auth),
+            object_presigner: None,
         }
+    }
+
+    /// 注入对象存储预签名器（服务端持有 S3 凭据，客户端只拿短期 URL）。
+    pub fn with_object_presigner(
+        mut self,
+        presigner: Arc<dyn crate::objects::ObjectPresigner>,
+    ) -> Self {
+        self.object_presigner = Some(presigner);
+        self
+    }
+
+    pub fn object_presigner(&self) -> Option<&Arc<dyn crate::objects::ObjectPresigner>> {
+        self.object_presigner.as_ref()
     }
 
     pub fn in_memory() -> Self {
@@ -332,6 +358,7 @@ struct InMemoryInner {
     groups: HashMap<String, (String, String)>,
     users: HashMap<String, InMemoryUser>,
     keys: HashMap<String, Vec<u8>>,
+    object_refs: HashSet<(String, String)>,
 }
 
 /// 内存实现的用户记录；display_name/role 暂只存储，控制台与协议暂不下发。
@@ -663,6 +690,25 @@ impl ServerStore for InMemoryStore {
             keys.push(SessionKey { conv_id, key });
         }
         Ok(keys)
+    }
+
+    async fn add_object_ref(&self, object_key: &str, conv_id: &str) -> Result<(), ImError> {
+        let mut inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        inner
+            .object_refs
+            .insert((object_key.to_owned(), conv_id.to_owned()));
+        Ok(())
+    }
+
+    async fn object_ref_allows(&self, object_key: &str, user_id: &str) -> Result<bool, ImError> {
+        let inner = self.inner.lock().map_err(|_| ImError::Storage)?;
+        Ok(inner.object_refs.iter().any(|(key, conv_id)| {
+            key == object_key
+                && inner
+                    .members
+                    .get(conv_id)
+                    .is_some_and(|members| members.contains(user_id))
+        }))
     }
 
     async fn unregister_route(&self, user_id: &str, device_id: &str) -> Result<(), ImError> {

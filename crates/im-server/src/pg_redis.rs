@@ -80,6 +80,12 @@ CREATE TABLE IF NOT EXISTS conversation_keys (
   key        BYTEA NOT NULL,
   created_at BIGINT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS object_refs (
+  object_key TEXT NOT NULL,
+  conv_id    TEXT NOT NULL,
+  PRIMARY KEY (object_key, conv_id)
+);
 ";
 
 const ROUTE_TTL_SECS: i64 = 24 * 3600;
@@ -933,5 +939,34 @@ impl ServerStore for PgRedisStore {
             .into_iter()
             .map(|(conv_id, key)| SessionKey { conv_id, key })
             .collect())
+    }
+
+    async fn add_object_ref(&self, object_key: &str, conv_id: &str) -> Result<(), ImError> {
+        sqlx::query(
+            "INSERT INTO object_refs (object_key, conv_id) VALUES ($1, $2)
+             ON CONFLICT (object_key, conv_id) DO NOTHING",
+        )
+        .bind(object_key)
+        .bind(conv_id)
+        .execute(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(())
+    }
+
+    async fn object_ref_allows(&self, object_key: &str, user_id: &str) -> Result<bool, ImError> {
+        let allowed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+               SELECT 1 FROM object_refs r
+               JOIN conversation_members m ON m.conv_id = r.conv_id AND m.user_id = $2
+               WHERE r.object_key = $1
+             )",
+        )
+        .bind(object_key)
+        .bind(user_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| ImError::Storage)?;
+        Ok(allowed)
     }
 }

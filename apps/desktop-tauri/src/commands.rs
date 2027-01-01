@@ -5,8 +5,9 @@ use std::{fs, path::PathBuf, sync::Arc};
 
 use im_crypto::Aes256GcmCipher;
 use im_ports::{
-    AttachmentRef, Cipher, Conversation, ErrorPayload, FileCardPayload, ForwardPayload, GroupInfo,
-    ImError, KeyStore, MessageBatchEvent, MessageView, SessionKey, VoiceRef, WhiteboardCardPayload,
+    conv_id_from_object_key, object_key_for, AttachmentRef, Cipher, Conversation, ErrorPayload,
+    FileCardPayload, ForwardPayload, GroupInfo, ImError, KeyStore, MessageBatchEvent, MessageView,
+    ObjectGrant, ObjectOp, SessionKey, VoiceRef, WhiteboardCardPayload,
 };
 use im_transport::WsTransport;
 use serde::{Deserialize, Serialize};
@@ -139,12 +140,19 @@ pub fn login(app: AppHandle, user_id: String, password: String) -> Result<(), Er
         return Err(ImError::invalid_argument("credentials").into());
     }
     let url = resolved_server_url(&app)?.ok_or(ImError::NotFound)?;
+    let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
+    let tls = crate::tls_options_for(&data_dir);
 
     // 临时连接仅用于 Login 握手；成功后另起连接做 KeySync。
-    let handshake = WsTransport::connect(&url, &user_id, format!("login-{}", std::process::id()))?;
+    let handshake = WsTransport::connect_with_options(
+        &url,
+        &user_id,
+        format!("login-{}", std::process::id()),
+        None,
+        tls.clone(),
+    )?;
     let token = handshake.login(&user_id, &password)?;
 
-    let data_dir = app.path().app_data_dir().map_err(|_| ImError::Storage)?;
     save_auth_session(
         &data_dir,
         auth_kek(&app)?.as_ref(),
@@ -154,11 +162,12 @@ pub fn login(app: AppHandle, user_id: String, password: String) -> Result<(), Er
         },
     )?;
 
-    let keyed = WsTransport::connect_with_token(
+    let keyed = WsTransport::connect_with_options(
         &url,
         &user_id,
         format!("keysync-{}", std::process::id()),
         Some(token),
+        tls,
     )?;
     for entry in keyed.fetch_session_keys()? {
         store_session_key(&app, &entry)?;
@@ -410,8 +419,8 @@ pub fn send_attachment(
     // 客户端密钥加密后才上传；对象存储与服务端只看到密文。
     // 附件字节按会话密钥加密（WSS 模式），未同步密钥时回退全局密钥。
     let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
-    // key 不含用户文件名，避免路径注入；扩展名对 S3 无语义。
-    let object_key = format!("attachments/{}.bin", Uuid::new_v4());
+    // key 不含用户文件名，避免路径注入；命名空间前缀 conv/{conv_id}/ 供服务端做成员授权。
+    let object_key = object_key_for(&conv_id, "attachments", &format!("{}.bin", Uuid::new_v4()));
     state.object_store.put(&object_key, &cipher_text)?;
 
     let reference = AttachmentRef {
@@ -477,6 +486,20 @@ pub fn send_forward(
     let view = state
         .service
         .send_forward(&conv_id, &payload, reply_to.as_deref())?;
+    // 转发携带附件/语音对象时，向服务端登记目标会话的读取授权（幂等，尽力而为）。
+    if let Some(ws) = state.ws_transport.as_ref() {
+        for item in &payload.items {
+            if let Some(key) = item
+                .attachment
+                .as_ref()
+                .and_then(|a| a.object_key.as_deref())
+            {
+                if conv_id_from_object_key(key).is_some() {
+                    let _ = ws.grant(ObjectOp::Refer, &conv_id, key);
+                }
+            }
+        }
+    }
     app.emit(
         EVENT_MESSAGE,
         MessageBatchEvent {
@@ -557,7 +580,7 @@ pub fn send_voice(
         return Err(ImError::invalid_argument("voice").into());
     }
     let cipher_text = state.encrypt_bytes(&conv_id, &input.bytes)?;
-    let object_key = format!("voices/{}.bin", Uuid::new_v4());
+    let object_key = object_key_for(&conv_id, "voices", &format!("{}.bin", Uuid::new_v4()));
     state.object_store.put(&object_key, &cipher_text)?;
 
     let reference = VoiceRef {

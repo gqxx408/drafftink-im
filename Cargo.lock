@@ -1991,6 +1991,7 @@ dependencies = [
  "im-crypto",
  "im-ports",
  "im-protocol",
+ "im-storage-object",
  "im-transport",
  "rand 0.8.8",
  "rcgen",
@@ -2039,11 +2040,14 @@ dependencies = [
  "im-protocol",
  "prost",
  "rustls",
+ "rustls-pemfile",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tokio-tungstenite",
  "uuid",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

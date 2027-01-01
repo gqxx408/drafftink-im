@@ -17,15 +17,14 @@
 # 生产 TLS：把证书放到 ./deploy/tls/server.crt 与 server.key，并设置
 #   IM_TLS_CERT_PEM=/etc/im/tls/server.crt \
 #   IM_TLS_KEY_PEM=/etc/im/tls/server.key
-# 不设置时服务端使用仅含 localhost 的自签证书。
+# 不设置时服务端生成一次性自签 CA + 叶子证书（SAN: localhost/127.0.0.1/::1），
+# 启动日志打印叶子指纹；设置 IM_TLS_CA_OUT=/etc/im/tls/ca.pem 可导出 CA 供客户端信任。
 #
-# 桌面端启用对象存储（不设则使用进程内存储，便于离线演示）：
-#   IM_OBJECT_ENDPOINT=http://127.0.0.1:9000 \
-#   IM_OBJECT_BUCKET=im-attachments \
-#   IM_OBJECT_ACCESS_KEY=im_minio \
-#   IM_OBJECT_SECRET_KEY=im_minio_dev_password \
-#   IM_OBJECT_REGION=us-east-1 \
-#   npm run tauri:dev
+# 客户端信任：
+#   IM_TLS_CA_CERT=/path/to/ca.pem     # 信任校内 CA 或导出的自签 CA（推荐）
+#   IM_TLS_CERT_SHA256=<叶子指纹>       # 可选证书固定
+#   IM_TLS_INSECURE=1                  # 仅本地开发：跳过校验
+# 桌面端不再读取 IM_OBJECT_* 凭据：对象存储由服务端持有，客户端只拿短期预签名 URL。
 
 services:
   postgres:
@@ -76,11 +75,20 @@ services:
       IM_BOOTSTRAP_PASSWORD: ${IM_BOOTSTRAP_PASSWORD:-}
       IM_BOOTSTRAP_NAME: ${IM_BOOTSTRAP_NAME:-}
       IM_BOOTSTRAP_ROLE: ${IM_BOOTSTRAP_ROLE:-teacher}
+      # 对象存储：凭据只留在服务端，由服务端签发短期预签名 URL（ObjectGrant）。
+      IM_OBJECT_ENDPOINT: ${IM_OBJECT_ENDPOINT:-http://minio:9000}
+      IM_OBJECT_BUCKET: ${IM_OBJECT_BUCKET:-im-attachments}
+      IM_OBJECT_ACCESS_KEY: ${IM_OBJECT_ACCESS_KEY:-im_minio}
+      IM_OBJECT_SECRET_KEY: ${IM_OBJECT_SECRET_KEY:-im_minio_dev_password}
+      IM_OBJECT_REGION: ${IM_OBJECT_REGION:-us-east-1}
+      # 自签回退时把 CA 导出到可写卷，供客户端通过 IM_TLS_CA_CERT 信任。
+      IM_TLS_CA_OUT: ${IM_TLS_CA_OUT:-/etc/im/tls-out/ca.pem}
     ports:
       - "${IM_PORT:-9443}:9443"
       - "${IM_ADMIN_PORT:-9444}:9444"
     volumes:
       - ./deploy/tls:/etc/im/tls:ro
+      - im_tlsdata:/etc/im/tls-out
     depends_on:
       postgres:
         condition: service_healthy
@@ -120,3 +128,4 @@ volumes:
   im_pgdata:
   im_redisdata:
   im_miniodata:
+  im_tlsdata:

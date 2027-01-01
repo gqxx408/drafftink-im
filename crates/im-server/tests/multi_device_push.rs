@@ -6,14 +6,17 @@ use std::{
 
 use im_ports::{Message, MessageStatus, ReceiptKind, Transport};
 use im_protocol::{frame_cmd, Cmd};
-use im_server::{serve, ServerState};
-use im_transport::WsTransport;
+use im_server::{self_signed_tls, serve_with_config, ServerState};
+use im_transport::{TlsOptions, WsTransport};
 use tokio::net::TcpListener;
 
-fn start_server() -> String {
+fn start_server() -> (String, TlsOptions) {
     let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
     let addr = listener.local_addr().unwrap();
+    let bundle = self_signed_tls().unwrap();
+    let ca_pem = bundle.ca_pem;
+    let config = bundle.config;
 
     thread::spawn(move || {
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -22,11 +25,13 @@ fn start_server() -> String {
             .unwrap();
         runtime.block_on(async move {
             let listener = TcpListener::from_std(listener).unwrap();
-            serve(listener, ServerState::default()).await.unwrap();
+            serve_with_config(listener, ServerState::default(), config)
+                .await
+                .unwrap();
         });
     });
 
-    format!("wss://{addr}")
+    (format!("wss://{addr}"), TlsOptions::with_ca_pem(ca_pem))
 }
 
 fn wait_for_push(transport: &WsTransport, expected: Cmd) -> im_protocol::Frame {
@@ -44,9 +49,17 @@ fn wait_for_push(transport: &WsTransport, expected: Cmd) -> im_protocol::Frame {
 
 #[test]
 fn message_and_receipt_fanout_to_online_devices() {
-    let url = start_server();
-    let teacher = WsTransport::connect(url.clone(), "teacher", "teacher-desktop").unwrap();
-    let student = WsTransport::connect(url, "student", "student-phone").unwrap();
+    let (url, tls) = start_server();
+    let teacher = WsTransport::connect_with_options(
+        url.clone(),
+        "teacher",
+        "teacher-desktop",
+        None,
+        tls.clone(),
+    )
+    .unwrap();
+    let student =
+        WsTransport::connect_with_options(url, "student", "student-phone", None, tls).unwrap();
     let conv_id = "s_student_teacher";
 
     teacher.join(conv_id).unwrap();

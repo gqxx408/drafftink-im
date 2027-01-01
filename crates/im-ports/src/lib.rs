@@ -502,6 +502,87 @@ impl<T: KeyStore + ?Sized> KeyStore for Arc<T> {
     }
 }
 
+/// 对象存储操作类型：凭据由服务端持有，客户端只申请短期授权。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ObjectOp {
+    Put,
+    Get,
+    Delete,
+    /// 转发登记：把已有对象授权给目标会话成员读取。
+    Refer,
+}
+
+/// 服务端签发的短期对象访问授权；`refer` 时 `url` 为空、`expires_in` 为 0。
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ObjectGrantReply {
+    pub url: String,
+    pub expires_in: i64,
+}
+
+/// 对象授权端口：客户端据此拿到预签名 URL，不再持有任何对象存储凭据。
+pub trait ObjectGrant: Send + Sync {
+    /// `conv_id` 对 put/get/delete 为对象所属会话，对 refer 为转发目标会话。
+    fn grant(
+        &self,
+        op: ObjectOp,
+        conv_id: &str,
+        object_key: &str,
+    ) -> Result<ObjectGrantReply, ImError>;
+}
+
+impl<T: ObjectGrant + ?Sized> ObjectGrant for Arc<T> {
+    fn grant(
+        &self,
+        op: ObjectOp,
+        conv_id: &str,
+        object_key: &str,
+    ) -> Result<ObjectGrantReply, ImError> {
+        (**self).grant(op, conv_id, object_key)
+    }
+}
+
+/// 会话命名空间对象键：`conv/{conv_id}/{kind}/{name}`。
+/// 前缀承载归属会话，服务端据此做成员校验与写入隔离。
+pub fn object_key_for(conv_id: &str, kind: &str, name: &str) -> String {
+    format!("conv/{conv_id}/{kind}/{name}")
+}
+
+/// 从对象键解析归属会话；格式不合法返回 None。
+pub fn conv_id_from_object_key(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("conv/")?;
+    let (conv, tail) = rest.split_once('/')?;
+    if conv.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some(conv)
+}
+
+/// 校验对象键：仅允许安全字符、`conv/{conv}/{kind}/{name}` 四段且无路径穿越。
+pub fn is_valid_object_key(key: &str) -> bool {
+    if key.is_empty() || key.len() > 200 || key.contains("..") || key.starts_with('/') {
+        return false;
+    }
+    if !key
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    let mut segments = key.split('/');
+    let (Some("conv"), Some(conv), Some(kind), Some(name), None) = (
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+        segments.next(),
+    ) else {
+        return false;
+    };
+    !conv.is_empty() && !kind.is_empty() && !name.is_empty()
+}
+
 /// 稳定错误码：前端按 code 分支，message 仅用于展示。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImError {
@@ -608,5 +689,19 @@ mod tests {
         assert_eq!(MessageStatus::from_i64(2).unwrap(), MessageStatus::Failed);
         assert_eq!(ReceiptKind::from_i64(3).unwrap(), ReceiptKind::Confirmed);
         assert!(ConversationKind::from_i64(9).is_err());
+    }
+
+    #[test]
+    fn object_key_namespace_helpers() {
+        let key = object_key_for("g_grade3", "attachments", "abc.bin");
+        assert_eq!(key, "conv/g_grade3/attachments/abc.bin");
+        assert_eq!(conv_id_from_object_key(&key), Some("g_grade3"));
+        assert!(is_valid_object_key(&key));
+        // 旧的无命名空间键、路径穿越、非法字符一律拒绝。
+        assert!(!is_valid_object_key("attachments/abc.bin"));
+        assert!(!is_valid_object_key("conv/g/attachments/../x"));
+        assert!(!is_valid_object_key("conv/g/attachments/a b.bin"));
+        assert!(!is_valid_object_key("conv/g/attachments/"));
+        assert_eq!(conv_id_from_object_key("s_a_b"), None);
     }
 }

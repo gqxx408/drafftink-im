@@ -35,6 +35,8 @@ pub enum Cmd {
     KeySyncAck = 25,
     Login = 26,
     LoginAck = 27,
+    ObjectGrant = 28,
+    ObjectGrantAck = 29,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -309,6 +311,7 @@ mod tests {
         assert_eq!(Cmd::try_from(21).unwrap(), Cmd::ListUsersAck);
         assert_eq!(Cmd::try_from(25).unwrap(), Cmd::KeySyncAck);
         assert_eq!(Cmd::try_from(27).unwrap(), Cmd::LoginAck);
+        assert_eq!(Cmd::try_from(29).unwrap(), Cmd::ObjectGrantAck);
     }
 
     #[test]

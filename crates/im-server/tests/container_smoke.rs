@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use im_ports::{Message, MessageStatus, Transport};
-use im_transport::WsTransport;
+use im_transport::{TlsOptions, WsTransport};
 
 #[test]
 fn container_wss_send_pull() {
@@ -21,7 +21,16 @@ fn container_wss_send_pull() {
         .unwrap()
         .as_millis();
     let conv_id = format!("smoke_conv_{suffix}");
-    let transport = WsTransport::connect(url, "smoke_teacher", "smoke_device").unwrap();
+    // TLS 策略取自环境：默认严格校验；自签容器可设 IM_TLS_CA_CERT 信任导出的 CA，
+    // 或显式 IM_TLS_INSECURE=1（仅限本地冒烟）。
+    let transport = WsTransport::connect_with_options(
+        url,
+        "smoke_teacher",
+        "smoke_device",
+        None,
+        TlsOptions::from_env(),
+    )
+    .unwrap();
     let msg = Message {
         msg_id: format!("smoke-msg-{suffix}"),
         conv_id: conv_id.clone(),

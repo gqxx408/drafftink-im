@@ -80,7 +80,9 @@ npm run tauri:dev
 
 桌面端服务器地址优先级：**环境变量 `IM_SERVER_URL` > 应用数据目录中的 `server-url.txt`（由 `set_server_url` 命令写入）> 离线 loopback 演示模式**。离线模式下可点击界面的“模拟家长回复”，连上服务端后该入口自动隐藏。
 
-如需附件上传到 MinIO，桌面端另设 `IM_OBJECT_*` 变量（见下表）；不设则用进程内对象存储。
+**TLS 信任**（默认严格校验，不再默认跳过）：客户端优先信任 `IM_TLS_CA_CERT` 指定的 CA（或应用数据目录下的 `tls-ca.pem`），支持 `IM_TLS_CERT_SHA256` 叶子指纹固定；仅本地开发可显式设 `IM_TLS_INSECURE=1`。服务端未配置证书时自动生成自签 CA+叶子证书并在启动日志打印叶子 SHA-256，设置 `IM_TLS_CA_OUT` 可导出 CA PEM 供客户端信任。
+
+**附件与语音对象存储**：客户端**不再读取 `IM_OBJECT_*` 凭据**；附件/语音字节以会话密钥加密后，通过服务端 `ObjectGrant` 签发的短期（300 秒）预签名 URL 上传/下载。对象存储凭据只配置在服务端。
 
 ### 3. 容器方式（可选）
 
@@ -98,7 +100,11 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 | `IM_SERVER_ADDR` | `127.0.0.1:9443` | WSS 监听地址 |
 | `DATABASE_URL` | 空 | PostgreSQL 连接串；与 `REDIS_URL` 成对出现才启用持久化后端 |
 | `REDIS_URL` | 空 | Redis 连接串；与 `DATABASE_URL` 成对出现 |
-| `IM_TLS_CERT_PEM` / `IM_TLS_KEY_PEM` | 空 | TLS 证书与私钥文件路径；都为空用 localhost 自签，只设一个报错 |
+| `IM_TLS_CERT_PEM` / `IM_TLS_KEY_PEM` | 空 | 服务端 TLS 证书与私钥文件路径；都为空时生成自签 CA+叶子（SAN: localhost/127.0.0.1/::1），只设一个报错 |
+| `IM_TLS_CA_OUT` | 空 | 自签回退或 PEM 模式下导出 CA PEM 的文件路径（供客户端 `IM_TLS_CA_CERT` 信任） |
+| `IM_TLS_CA_CERT` | 空 | 桌面端信任的 CA PEM 路径（校内 CA 或服务端导出的自签 CA）；未设时读应用数据目录 `tls-ca.pem` |
+| `IM_TLS_CERT_SHA256` | 空 | 桌面端叶子证书 SHA-256 指纹固定（hex，可带 `:`）；须与 CA 校验同时通过 |
+| `IM_TLS_INSECURE` | 空 | 设为 `1` 时桌面端跳过证书校验（仅本地开发；默认严格校验） |
 | `IM_ADMIN_ADDR` | 空 | 只读管理台监听地址；为空不启用 |
 | `IM_ADMIN_TOKEN` | 空 | 管理台 Bearer token；为空时即使设了地址也不启用 |
 | `IM_SERVER_URL` | 空 | 桌面端 WSS 地址；优先级高于本地配置文件 |
@@ -107,9 +113,9 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 | `IM_AUTH_SECRET` | 空 | 服务端令牌签名密钥；设置后强制登录鉴权，未设置进入兼容模式（信任自报身份，仅限本地开发） |
 | `IM_AUTH_TOKEN_TTL_SECS` | `604800` | 登录令牌有效期（秒） |
 | `IM_BOOTSTRAP_USER` / `IM_BOOTSTRAP_PASSWORD` | 空 | 服务端启动时幂等开户；配合 `IM_BOOTSTRAP_NAME` / `IM_BOOTSTRAP_ROLE`（默认 `teacher`） |
-| `IM_OBJECT_ENDPOINT` | 空 | S3/MinIO 端点；设置后桌面端启用对象存储 |
-| `IM_OBJECT_BUCKET` | 空 | 对象存储桶名 |
-| `IM_OBJECT_ACCESS_KEY` / `IM_OBJECT_SECRET_KEY` | 空 | 对象存储凭据（桌面端持有） |
+| `IM_OBJECT_ENDPOINT` | 空 | **服务端** S3/MinIO/Silo 端点；设置后启用预签名授权（客户端不读该变量） |
+| `IM_OBJECT_BUCKET` | 空 | **服务端** 对象存储桶名 |
+| `IM_OBJECT_ACCESS_KEY` / `IM_OBJECT_SECRET_KEY` | 空 | **服务端** 对象存储凭据（不再下发给客户端） |
 | `IM_OBJECT_REGION` | `us-east-1` | 对象存储区域 |
 | `IM_TEST_DATABASE_URL` / `IM_TEST_REDIS_URL` | 空 | 设置后运行 PG/Redis 实连集成测试，否则跳过 |
 | `IM_SMOKE_SERVER_URL` | 空 | 设置后对运行中服务端跑容器冒烟测试，否则跳过 |
@@ -125,6 +131,15 @@ Dockerfile 为多阶段构建，**只编译 `im-server`**，运行时以非 root
 见上文 `Cmd` 枚举与发送链路。帧字段：`cmd / seq / msg_id / client_msg_id / conv_id / sender_id / timestamp / payload / error_code / messages / msg_type / receipt_kind / limit / device_id / target_conn_id / silent / reply_to_msg_id / member_ids / group_name / users`。`payload` 在客户端已是密文，服务端不解密。
 
 登录与会话密钥：`Login(26)`（payload 为 `{userId,password}` JSON）→ `LoginAck(27)`（payload 为 `{token,userId}`）；`KeySync(24)` → `KeySyncAck(25)`（payload 为 `{keys:[{convId,key(hex32)}]}`，仅下发给会话成员）。握手期可携带 `Authorization: Bearer <token>`，服务端校验并绑定连接身份；强制模式（设置了 `IM_AUTH_SECRET`）下业务帧的 `sender_id` 必须与绑定身份一致。
+
+对象授权：`ObjectGrant(28)`（payload `{op:"put"|"get"|"delete"|"refer", convId, objectKey}`）→ `ObjectGrantAck(29)`（payload `{url, expiresIn}`；`refer` 返回空 url）。对象键必须为 `conv/{convId}/{kind}/{name}`：put/delete 仅限对象所属会话成员且前缀匹配；get 允许所属会话成员或已通过 `refer` 登记的目标会话成员；`refer` 由能读该对象且属于目标会话的成员发起。服务端未配置对象存储时返回 `E_IM_STORAGE`（失败关闭）。
+
+### 安全模型
+
+- **TLS**：服务端优先使用 `IM_TLS_CERT_PEM`/`IM_TLS_KEY_PEM`（校内 CA 签发）；未配置时生成一次性自签 CA + 叶子证书（SAN: `localhost` / `127.0.0.1` / `::1`）。客户端默认严格校验：信任 webpki 公共根，或 `IM_TLS_CA_CERT` / 数据目录 `tls-ca.pem` 指定的 CA，可选 `IM_TLS_CERT_SHA256` 叶子指纹固定；仅 `IM_TLS_INSECURE=1` 显式关闭。
+- **身份**：`IM_AUTH_SECRET` 强制登录后，口令（PBKDF2-HMAC-SHA256）换 HMAC 令牌，握手绑定连接身份，业务帧不能冒充。
+- **消息机密性**：服务端按会话成员下发 32 字节会话密钥（`conversation_keys`），客户端按会话密钥 AES-256-GCM 加解密，密钥以设备 KEK 加密存 `im.keys.sqlite3`；附件/语音字节同样先加密再上传。
+- **对象存储**：S3 凭据只在服务端；客户端仅申请 300 秒预签名 URL（`ObjectGrant`），按会话前缀与成员关系授权，转发以 `refer` 显式登记。
 
 ### Tauri 命令（`apps/desktop-tauri`）
 

@@ -6,9 +6,9 @@ use im_core::ImService;
 use im_crypto::Aes256GcmCipher;
 use im_ports::{ImError, KeyStore, MessageBatchEvent, ObjectStore, ReceiptKind, Transport};
 use im_protocol::{frame_cmd, Cmd};
-use im_storage_object::{InMemoryObjectStore, S3ObjectStore};
+use im_storage_object::{InMemoryObjectStore, PresignedObjectStore};
 use im_storage_sqlite::SqliteMessageStore;
-use im_transport::{LoopbackTransport, WsTransport};
+use im_transport::{LoopbackTransport, TlsOptions, WsTransport};
 use tauri::{AppHandle, Builder, Emitter, Manager};
 
 mod commands;
@@ -61,8 +61,12 @@ pub fn run() {
                     let device_id = std::env::var("IM_DEVICE_ID")
                         .unwrap_or_else(|_| format!("desktop-{}", std::process::id()));
                     let token = auth.as_ref().map(|session| session.token.clone());
-                    let ws = Arc::new(WsTransport::connect_with_token(
-                        url, &identity, &device_id, token,
+                    let ws = Arc::new(WsTransport::connect_with_options(
+                        url,
+                        &identity,
+                        &device_id,
+                        token,
+                        tls_options_for(&data_dir),
                     )?);
                     (ws.clone(), None, Some(ws))
                 }
@@ -83,12 +87,11 @@ pub fn run() {
                 None
             };
 
-            // 配置 IM_OBJECT_ENDPOINT 等变量时走 S3/MinIO；否则进程内存储，便于离线演示。
-            let object_store: Arc<dyn ObjectStore> = if std::env::var("IM_OBJECT_ENDPOINT").is_ok()
-            {
-                Arc::new(S3ObjectStore::from_env()?)
-            } else {
-                Arc::new(InMemoryObjectStore::default())
+            // WSS 模式：对象存储凭据只留在服务端，客户端用短期预签名 URL 读写；
+            // 离线演示用进程内存储。客户端不再读取 IM_OBJECT_* 凭据。
+            let object_store: Arc<dyn ObjectStore> = match ws_transport.clone() {
+                Some(ws) => Arc::new(PresignedObjectStore::new(ws)),
+                None => Arc::new(InMemoryObjectStore::default()),
             };
 
             let mut service = ImService::new(store, Arc::new(transport), cipher.clone(), identity);
@@ -197,6 +200,20 @@ fn spawn_push_worker(app: AppHandle, service: Arc<state::AppService>, ws: Arc<Ws
             }
         })
         .expect("failed to spawn push worker");
+}
+
+/// 客户端 TLS 策略：环境变量优先（IM_TLS_CA_CERT / IM_TLS_CERT_SHA256 / IM_TLS_INSECURE），
+/// 否则尝试应用数据目录下的 tls-ca.pem（学校 CA 或服务端导出的自签 CA）。
+pub(crate) fn tls_options_for(data_dir: &Path) -> TlsOptions {
+    let mut options = TlsOptions::from_env();
+    if options.ca_pem.is_none() && !options.insecure {
+        if let Ok(pem) = fs::read(data_dir.join("tls-ca.pem")) {
+            if !pem.is_empty() {
+                options.ca_pem = Some(pem);
+            }
+        }
+    }
+    options
 }
 
 pub(crate) fn load_or_create_key(path: &Path) -> Result<[u8; 32], Box<dyn Error>> {

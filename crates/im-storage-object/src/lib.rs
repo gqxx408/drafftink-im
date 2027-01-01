@@ -5,11 +5,11 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use hmac::{Hmac, Mac};
-use im_ports::{ImError, ObjectStore};
+use im_ports::{conv_id_from_object_key, ImError, ObjectGrant, ObjectOp, ObjectStore};
 use reqwest::blocking::Client;
 use sha2::{Digest, Sha256};
 
@@ -153,6 +153,139 @@ impl S3ObjectStore {
             Err(ImError::Storage)
         }
     }
+
+    /// SigV4 查询串预签名（path-style）：返回带短期有效期的 PUT/GET/DELETE URL。
+    /// 服务端持有长期凭据，客户端只拿短期 URL，不再接触 access/secret key。
+    pub fn presign(&self, method: &str, key: &str, expires_secs: u64) -> Result<String, ImError> {
+        let now = Utc::now();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let host = self.signer.host();
+        let canonical_uri = format!("/{}/{}", self.signer.bucket, key);
+        let scope = format!("{}/{}/s3/aws4_request", date_stamp, self.signer.region);
+        let credential = format!("{}/{}", self.signer.access_key, scope);
+        let expires = expires_secs.clamp(1, 604_800);
+
+        let mut params = [
+            ("X-Amz-Algorithm", "AWS4-HMAC-SHA256".to_owned()),
+            ("X-Amz-Credential", credential),
+            ("X-Amz-Date", amz_date.clone()),
+            ("X-Amz-Expires", expires.to_string()),
+            ("X-Amz-SignedHeaders", "host".to_owned()),
+        ];
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_query = params
+            .iter()
+            .map(|(name, value)| format!("{}={}", uri_encode(name), uri_encode(value)))
+            .collect::<Vec<_>>()
+            .join("&");
+        let canonical_headers = format!("host:{host}\n");
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let string_to_sign = format!(
+            "AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}",
+            sha256_hex(canonical_request.as_bytes())
+        );
+
+        let k_date = hmac_sha256(
+            format!("AWS4{}", self.signer.secret_key).as_bytes(),
+            date_stamp.as_bytes(),
+        );
+        let k_region = hmac_sha256(&k_date, self.signer.region.as_bytes());
+        let k_service = hmac_sha256(&k_region, b"s3");
+        let k_signing = hmac_sha256(&k_service, b"aws4_request");
+        let signature = hex::encode(hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+        Ok(format!(
+            "{}/{}/{}?{canonical_query}&X-Amz-Signature={signature}",
+            self.signer.endpoint.trim_end_matches('/'),
+            self.signer.bucket,
+            key,
+        ))
+    }
+}
+
+/// SigV4 查询参数编码：保留 RFC3986 unreserved 字符，其余（含 `/`）百分号编码。
+fn uri_encode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// 客户端对象存储：不持有任何 S3 凭据，仅通过服务端签发的短期 URL 读写。
+/// 对象键必须带会话命名空间（`conv/{conv_id}/...`），会话 id 从键前缀解析。
+pub struct PresignedObjectStore {
+    grant: Arc<dyn ObjectGrant>,
+    http: Client,
+}
+
+impl PresignedObjectStore {
+    pub fn new(grant: Arc<dyn ObjectGrant>) -> Self {
+        Self {
+            grant,
+            http: Client::new(),
+        }
+    }
+
+    fn conv_for_key(key: &str) -> Result<&str, ImError> {
+        conv_id_from_object_key(key).ok_or(ImError::invalid_argument("object_key"))
+    }
+
+    fn grant_url(&self, op: ObjectOp, key: &str) -> Result<String, ImError> {
+        let conv_id = Self::conv_for_key(key)?;
+        let reply = self.grant.grant(op, conv_id, key)?;
+        if reply.url.is_empty() {
+            return Err(ImError::Storage);
+        }
+        Ok(reply.url)
+    }
+}
+
+impl ObjectStore for PresignedObjectStore {
+    fn put(&self, key: &str, bytes: &[u8]) -> Result<(), ImError> {
+        let url = self.grant_url(ObjectOp::Put, key)?;
+        let response = self
+            .http
+            .put(url)
+            .body(bytes.to_vec())
+            .send()
+            .map_err(|_| ImError::Storage)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(ImError::Storage)
+        }
+    }
+
+    fn get(&self, key: &str) -> Result<Vec<u8>, ImError> {
+        let url = self.grant_url(ObjectOp::Get, key)?;
+        let response = self.http.get(url).send().map_err(|_| ImError::Storage)?;
+        if !response.status().is_success() {
+            return Err(ImError::Storage);
+        }
+        response
+            .bytes()
+            .map(|bytes| bytes.to_vec())
+            .map_err(|_| ImError::Storage)
+    }
+
+    fn delete(&self, key: &str) -> Result<(), ImError> {
+        let url = self.grant_url(ObjectOp::Delete, key)?;
+        let response = self.http.delete(url).send().map_err(|_| ImError::Storage)?;
+        if response.status().is_success() {
+            Ok(())
+        } else {
+            Err(ImError::Storage)
+        }
+    }
 }
 
 impl ObjectStore for S3ObjectStore {
@@ -271,5 +404,86 @@ mod tests {
         assert!(authorization.starts_with("AWS4-HMAC-SHA256 Credential=test-access/"));
         assert!(authorization.contains("/us-east-1/s3/aws4_request"));
         assert_eq!(payload_hash, sha256_hex(b"payload"));
+    }
+
+    fn test_store() -> S3ObjectStore {
+        S3ObjectStore {
+            signer: Signer {
+                endpoint: "http://127.0.0.1:9000".into(),
+                bucket: "im-attachments".into(),
+                region: "us-east-1".into(),
+                access_key: "test-access".into(),
+                secret_key: "test-secret".into(),
+            },
+            client: Client::new(),
+        }
+    }
+
+    #[test]
+    fn presigned_url_has_sorted_query_and_signature() {
+        let store = test_store();
+        let url = store
+            .presign("PUT", "conv/g_grade3/attachments/a.bin", 300)
+            .unwrap();
+        assert!(url
+            .starts_with("http://127.0.0.1:9000/im-attachments/conv/g_grade3/attachments/a.bin?"));
+        // 查询参数按名称排序，凭据中的 `/` 必须百分号编码。
+        assert!(url.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256"));
+        assert!(url.contains("X-Amz-Credential=test-access%2F"));
+        assert!(url.contains("X-Amz-Expires=300"));
+        assert!(url.contains("X-Amz-SignedHeaders=host"));
+        let sig = url.split("X-Amz-Signature=").nth(1).unwrap();
+        assert_eq!(sig.len(), 64);
+        assert!(sig.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(url.find("X-Amz-Algorithm").unwrap() < url.find("X-Amz-Credential").unwrap());
+        assert!(url.find("X-Amz-Credential").unwrap() < url.find("X-Amz-Date").unwrap());
+    }
+
+    struct FakeGrant {
+        ops: Mutex<Vec<(ObjectOp, String, String)>>,
+        url: String,
+    }
+
+    impl ObjectGrant for FakeGrant {
+        fn grant(
+            &self,
+            op: ObjectOp,
+            conv_id: &str,
+            object_key: &str,
+        ) -> Result<im_ports::ObjectGrantReply, ImError> {
+            self.ops
+                .lock()
+                .unwrap()
+                .push((op, conv_id.to_owned(), object_key.to_owned()));
+            Ok(im_ports::ObjectGrantReply {
+                url: self.url.clone(),
+                expires_in: 300,
+            })
+        }
+    }
+
+    #[test]
+    fn presigned_store_derives_conversation_and_rejects_legacy_keys() {
+        let grant = Arc::new(FakeGrant {
+            ops: Mutex::new(Vec::new()),
+            url: "http://127.0.0.1:1/unreachable".into(),
+        });
+        let store = PresignedObjectStore::new(grant.clone());
+        // 旧格式键（无会话命名空间）直接拒绝，不发起授权请求。
+        assert_eq!(
+            store.get("attachments/legacy.bin"),
+            Err(ImError::InvalidArgument)
+        );
+        assert!(grant.ops.lock().unwrap().is_empty());
+
+        // 合法键会按会话申请授权（此处 URL 不可达，故网络阶段失败，但授权已发出）。
+        assert_eq!(
+            store.get("conv/g_grade3/attachments/a.bin"),
+            Err(ImError::Storage)
+        );
+        let ops = grant.ops.lock().unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].0, ObjectOp::Get);
+        assert_eq!(ops[0].1, "g_grade3");
     }
 }

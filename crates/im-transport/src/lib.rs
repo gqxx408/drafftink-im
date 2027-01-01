@@ -13,16 +13,11 @@ use std::{
 use chrono::Utc;
 use futures_util::{SinkExt, StreamExt};
 use im_ports::{
-    Ack, Cipher, ConvId, GroupAdmin, GroupInfo, ImError, Message, MessageStatus, ReceiptKind, Seq,
-    SessionKey, Transport, UserId,
+    Ack, Cipher, ConvId, GroupAdmin, GroupInfo, ImError, Message, MessageStatus, ObjectGrant,
+    ObjectGrantReply, ObjectOp, ReceiptKind, Seq, SessionKey, Transport, UserId,
 };
 use im_protocol::{decode, encode, frame_cmd, im_error_from_code, Cmd, Frame};
-use rustls::{
-    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
-    crypto::{verify_tls12_signature, verify_tls13_signature},
-    pki_types::{CertificateDer, ServerName, UnixTime},
-    ClientConfig, DigitallySignedStruct, SignatureScheme,
-};
+use rustls::ClientConfig;
 use tokio::{net::TcpStream, sync::mpsc, time::interval};
 use tokio_tungstenite::{
     connect_async_tls_with_config,
@@ -30,6 +25,9 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream,
 };
 use uuid::Uuid;
+
+pub mod tls;
+pub use tls::TlsOptions;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 const PONG_TIMEOUT: Duration = Duration::from_secs(60);
@@ -57,6 +55,23 @@ struct KeyEntry {
     conv_id: String,
     /// 32 字节会话密钥的 hex 编码；仅经 TLS 传输，不落日志。
     key: String,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ObjectGrantRequest {
+    op: ObjectOp,
+    conv_id: String,
+    object_key: String,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ObjectGrantResponse {
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    expires_in: i64,
 }
 
 #[derive(Default)]
@@ -173,57 +188,6 @@ impl Transport for LoopbackTransport {
 // WSS + Protobuf 客户端
 // ---------------------------------------------------------------------------
 
-/// 开发期接受自签证书。生产部署应改为校内 CA 证书 + 证书固定。
-#[derive(Debug)]
-struct NoCertVerifier;
-
-impl ServerCertVerifier for NoCertVerifier {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
-    ) -> Result<ServerCertVerified, rustls::Error> {
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
-        )
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        rustls::crypto::ring::default_provider()
-            .signature_verification_algorithms
-            .supported_schemes()
-    }
-}
-
 struct Request {
     frame: Frame,
     expected: Cmd,
@@ -252,15 +216,28 @@ impl WsTransport {
     }
 
     /// 带 Bearer token 连接：服务端在 TLS 握手时校验并绑定连接身份。
+    /// TLS 策略取自环境变量（默认严格校验证书；本地开发可设 IM_TLS_INSECURE=1）。
     pub fn connect_with_token(
         url: impl Into<String>,
         user_id: impl Into<String>,
         device_id: impl Into<String>,
         token: Option<String>,
     ) -> Result<Self, ImError> {
+        Self::connect_with_options(url, user_id, device_id, token, TlsOptions::from_env())
+    }
+
+    /// 显式指定 TLS 策略（自定义 CA / 证书 pin / insecure）。
+    pub fn connect_with_options(
+        url: impl Into<String>,
+        user_id: impl Into<String>,
+        device_id: impl Into<String>,
+        token: Option<String>,
+        tls: TlsOptions,
+    ) -> Result<Self, ImError> {
         let url = url.into();
         let user_id = user_id.into();
         let device_id = device_id.into();
+        let client_config = tls::build_client_config(&tls)?;
         let (tx, rx) = mpsc::unbounded_channel::<Request>();
         let (push_tx, push_rx) = std_mpsc::channel::<Frame>();
         let push_tx_for_loop = push_tx.clone();
@@ -271,7 +248,7 @@ impl WsTransport {
                     .enable_all()
                     .build()
                     .expect("failed to build ws runtime");
-                runtime.block_on(client_loop(url, token, rx, push_tx_for_loop));
+                runtime.block_on(client_loop(url, token, client_config, rx, push_tx_for_loop));
             })
             .map_err(|_| ImError::Transport)?;
         Ok(Self {
@@ -424,6 +401,34 @@ impl GroupAdmin for WsTransport {
     }
 }
 
+impl ObjectGrant for WsTransport {
+    fn grant(
+        &self,
+        op: ObjectOp,
+        conv_id: &str,
+        object_key: &str,
+    ) -> Result<ObjectGrantReply, ImError> {
+        let payload = serde_json::to_vec(&ObjectGrantRequest {
+            op,
+            conv_id: conv_id.to_owned(),
+            object_key: object_key.to_owned(),
+        })
+        .map_err(|_| ImError::Transport)?;
+        let frame = Frame {
+            cmd: Cmd::ObjectGrant as i32,
+            payload,
+            ..Default::default()
+        };
+        let response = self.rpc(frame, Cmd::ObjectGrantAck)?;
+        let parsed: ObjectGrantResponse =
+            serde_json::from_slice(&response.payload).map_err(|_| ImError::Transport)?;
+        Ok(ObjectGrantReply {
+            url: parsed.url,
+            expires_in: parsed.expires_in,
+        })
+    }
+}
+
 impl Transport for WsTransport {
     fn send_message(&self, msg: &Message) -> Result<Ack, ImError> {
         let frame = Frame {
@@ -480,12 +485,12 @@ impl Transport for WsTransport {
     }
 }
 
-async fn connect_once(url: &str, token: Option<&str>) -> Result<WsStream, ImError> {
-    let config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoCertVerifier))
-        .with_no_client_auth();
-    let connector = tokio_tungstenite::Connector::Rustls(Arc::new(config));
+async fn connect_once(
+    url: &str,
+    token: Option<&str>,
+    config: Arc<ClientConfig>,
+) -> Result<WsStream, ImError> {
+    let connector = tokio_tungstenite::Connector::Rustls(config);
     // 令牌放在握手 Authorization 头：服务端在 accept 阶段完成身份校验与绑定。
     let mut request = url.into_client_request().map_err(|_| ImError::Transport)?;
     if let Some(token) = token {
@@ -504,6 +509,7 @@ async fn connect_once(url: &str, token: Option<&str>) -> Result<WsStream, ImErro
 async fn client_loop(
     url: String,
     token: Option<String>,
+    config: Arc<ClientConfig>,
     mut rx: mpsc::UnboundedReceiver<Request>,
     push_tx: std_mpsc::Sender<Frame>,
 ) {
@@ -511,7 +517,7 @@ async fn client_loop(
         if rx.is_closed() {
             break;
         }
-        match connect_once(&url, token.as_deref()).await {
+        match connect_once(&url, token.as_deref(), config.clone()).await {
             Ok(stream) => {
                 let _ = run_session(stream, &mut rx, &push_tx).await;
             }
